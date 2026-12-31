@@ -41,17 +41,25 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: 缓存 OpenWrt 下载与工具链
-        uses: actions/cache@v4
+      - name: 恢复 OpenWrt 下载缓存
+        id: cache-dl
+        uses: actions/cache/restore@v4
+        with:
+          path: dl
+          key: openwrt-m520-${{ runner.os }}-dl-${{ hashFiles('configs/m520-nss.config') }}
+          restore-keys: |
+            openwrt-m520-${{ runner.os }}-dl-
+
+      - name: 恢复 host 工具与工具链缓存
+        id: cache-staging
+        uses: actions/cache/restore@v4
         with:
           path: |
-            dl
             staging_dir/toolchain-*
             staging_dir/host
-          key: openwrt-m520-${{ runner.os }}-${{ hashFiles('configs/m520-nss.config', 'package/kernel/mac80211/Makefile') }}
+          key: openwrt-m520-${{ runner.os }}-staging-${{ hashFiles('configs/m520-nss.config', 'package/kernel/mac80211/Makefile') }}
           restore-keys: |
-            openwrt-m520-${{ runner.os }}-
-          save-always: true
+            openwrt-m520-${{ runner.os }}-staging-
 
       - name: 确认 rust CI-LLVM 缓存就位
         run: |
@@ -176,7 +184,16 @@ jobs:
           path: prepare.log
           if-no-files-found: warn
 
+      - name: 编译 host 工具、工具链与内核
+        run: |
+          set -o pipefail
+          make -j$(nproc) tools/install toolchain/install target/linux/compile V=s 2>&1 | tee prep-tools.log
+          RC="${PIPESTATUS[0]}"
+          echo "host/toolchain/kernel 编译返回码: $RC"
+          exit "$RC"
+
       - name: 编译固件
+        id: build
         run: |
           set -o pipefail
           TARGET="${{ github.event.inputs.target_pkg }}"
@@ -262,3 +279,19 @@ jobs:
         with:
           name: build-config
           path: build.config
+
+      - name: 保存 OpenWrt 下载缓存
+        if: always() && steps.cache-dl.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: dl
+          key: openwrt-m520-${{ runner.os }}-dl-${{ hashFiles('configs/m520-nss.config') }}
+
+      - name: 保存 host 工具与工具链缓存
+        if: always() && steps.build.outcome == 'success' && steps.cache-staging.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            staging_dir/toolchain-*
+            staging_dir/host
+          key: openwrt-m520-${{ runner.os }}-staging-${{ hashFiles('configs/m520-nss.config', 'package/kernel/mac80211/Makefile') }}
