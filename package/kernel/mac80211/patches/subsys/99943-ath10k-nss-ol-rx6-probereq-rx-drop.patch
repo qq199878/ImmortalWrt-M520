@@ -1,0 +1,55 @@
+--- a/drivers/net/wireless/ath/ath10k/wmi.c
++++ b/drivers/net/wireless/ath/ath10k/wmi.c
+@@ -18,6 +18,7 @@
+ #include "wmi-ops.h"
+ #include "p2p.h"
+ #include "hw.h"
++#include "nss_ol.h"
+ #include "hif.h"
+ #include "txrx.h"
+ 
+@@ -2615,6 +2616,44 @@ int ath10k_wmi_event_mgmt_rx(struct ath10k *ar, struct sk_buff *skb)
+ 	hdr = (struct ieee80211_hdr *)skb->data;
+ 	fc = le16_to_cpu(hdr->frame_control);
+ 
++	/* unsup (99943 log-only variant): rx-mgmt log kept, probe-req drop REMOVED.
++	 * rx4: beacon/deauth/probe-resp TX all
++	 * suppressed, VAP up survived ~2.34s, NSS
++	 * trapped PC=40017930 ~79ms BEFORE the
++	 * suppressed probe resp submit.  TX mgmt
++	 * excluded; bss-info changed=0x2000 is
++	 * BSS_CHANGED_QOS, which has no handler in
++	 * ath10k_bss_info_changed (host-inert).
++	 * Remaining: RX probe req interaction /
++	 * VAP-up state.  CE5/HTT RX ownership is
++	 * already NSS (host RX_IND dropped by
++	 * 99929 whitelist), so host cannot stop
++	 * NSS-side RX processing; but essential
++	 * mgmt RX reaches mac80211/hostapd only
++	 * via this WMI event.  Drop ONLY probe
++	 * req delivery on the quiesced radio
++	 * (log first 64, count all mgmt rx fc).
++	 * Survive soak => host mgmt-rx delivery
++	 * chain convicted; still trap => NSS/fw
++	 * RX processing or VAP state convicted,
++	 * host delivery excluded. */
++	if (ath10k_nss_ol_quiesced(ar)) {
++		static atomic_t rx_mgmt_cnt = ATOMIC_INIT(0);
++		int n = atomic_inc_return(&rx_mgmt_cnt);
++
++		if (n <= 8) /* long: rx-mgmt spam cap, delivered kept */
++			ath10k_info(ar,
++				    "nss_ol rx-mgmt n=%d fc=0x%04x len=%u chan=%u\n",
++				    n, fc, skb->len, channel);
++		if (ieee80211_is_probe_req(hdr->frame_control))
++			ath10k_info(ar,
++				    "nss_ol probe-req-rx-delivered n=%d len=%u\n",
++				    n, skb->len);
++		/* unsup: NO drop; fall through to stock
++		 * mac80211/hostapd delivery. 99945 keeps
++		 * mgmt frames out of NSS HTT RX ring. */
++	}
++
+ 	/* Firmware is guaranteed to report all essential management frames via
+ 	 * WMI while it can deliver some extra via HTT. Since there can be
+ 	 * duplicates split the reporting wrt monitor/sniffing.

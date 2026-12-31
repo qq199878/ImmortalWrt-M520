@@ -1,0 +1,54 @@
+diff -ruN a/drivers/net/wireless/ath/ath10k/nss_ol.c b/drivers/net/wireless/ath/ath10k/nss_ol.c
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.c	2026-12-30 14:18:32.488477298 +0000
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c	2026-12-30 14:18:37.597214243 +0000
+@@ -1264,10 +1264,35 @@
+ 	if (!msg)
+ 		return -ENOMEM;
+ 
++	/* probe2 (stage18-vdev): INIT前二分.  Previous shot ignited
++	 * at the echo probe right after INIT ACK, POST_RECV never
++	 * sent.  Bisect what precedes INIT with the same empty WMI
++	 * echo (soak 2 s + barrier) at three points:
++	 *   PRE_QUIESCE  birth suppression armed, htt_setup/bank-cfg
++	 *                done, CE4/CE5 still host-owned (control:
++	 *                echo at this core_start position itself)
++	 *   POST_QUIESCE CE4/CE5 quiesced/reclaimed, before NSS
++	 *                register (convicts quiesce)
++	 *   PRE_INIT     nss_register_wifi_if done, INIT not sent
++	 *                (convicts register)
++	 * All three survive => abort BEFORE INIT (unregister +
++	 * un-quiesce, no RESET: INIT never sent, nothing to reset)
++	 * and INIT itself (message content / NSS INIT handling) is
++	 * the mine by elimination vs the previous shot.  Any probe
++	 * failure aborts pre-INIT; sequence script reboots if the
++	 * firmware crashed, else retreats to stock. */
++	ret = ath10k_nss_ol_e1_soak(ar, 0, "PRE_QUIESCE");
++	if (ret)
++		goto err_unquiesce;
++
+ 	ret = ath10k_nss_ol_quiesce(ar, radio);
+ 	if (ret)
+ 		goto err_unquiesce;
+ 
++	ret = ath10k_nss_ol_e1_soak(ar, 0, "POST_QUIESCE");
++	if (ret)
++		goto err_unquiesce;
++
+ 	radio->ctx = nss_register_wifi_if(radio->radio_ifnum,
+ 					  ath10k_nss_ol_ce_cb,
+ 					  ath10k_nss_ol_ext_cb,
+@@ -1285,6 +1310,14 @@
+ 		goto err_unquiesce;
+ 	}
+ 
++	ret = ath10k_nss_ol_e1_soak(ar, 0, "PRE_INIT");
++	if (ret)
++		goto err_unregister;
++	ath10k_info(ar,
++		    "nss_ol probe2 all pre-INIT probes survived, aborting before INIT\n");
++	ret = -EAGAIN;
++	goto err_unregister;
++
+ 	ce_priv = ath10k_ce_priv(ar);
+ 	memset(msg, 0, sizeof(*msg));
+ 	msg->msg.initmsg.radio_id = radio->radio_id;

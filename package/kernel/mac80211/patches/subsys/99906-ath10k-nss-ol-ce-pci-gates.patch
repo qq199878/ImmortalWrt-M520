@@ -1,0 +1,153 @@
+Subject: [PATCH] ath10k: NSS OL CE/PCI quiesce gates
+
+CE service_any skips CE4/CE5 when quiesced, CE1/CE5 callbacks
+stop polling CE4, send-complete check gated, CE5 posting
+capped at 8 buffers during birth and forbidden after Q
+(covers rx_post_retry timer), dest-ring index helpers for
+the CE5 reclaim sequence.
+---
+--- a/drivers/net/wireless/ath/ath10k/ce.c
++++ b/drivers/net/wireless/ath/ath10k/ce.c
+@@ -11,6 +11,8 @@
+ #include "hif.h"
+ #include "ce.h"
+ #include "debug.h"
++#include "core.h"
++#include "nss_ol.h"
+ 
+ /*
+  * Support for Copy Engine hardware, which is mainly used for
+@@ -1270,6 +1272,13 @@
+ 	intr_summary = ath10k_ce_interrupt_summary(ar);
+ 
+ 	for (ce_id = 0; intr_summary && (ce_id < CE_COUNT); ce_id++) {
++		/* NSS OL Q point: CE4/CE5 belong to NSS, host NAPI
++		 * must never service them again (CE0-CE3 control
++		 * plane keeps running).  The per-engine primitive
++		 * stays ungated for the quiesce drain itself. */
++		if ((ce_id == 4 || ce_id == 5) &&
++		    ath10k_nss_ol_quiesced(ar))
++			continue;
+ 		if (intr_summary & (1 << ce_id))
+ 			intr_summary &= ~(1 << ce_id);
+ 		else
+@@ -1321,6 +1330,24 @@
+ }
+ EXPORT_SYMBOL(ath10k_ce_disable_interrupt);
+ 
++/* NSS OL quiesce helpers: dest-ring HW index access for the
++ * CE5 reclaim sequence in nss_ol.c. */
++u32 ath10k_ce_dest_ring_read_index(struct ath10k *ar, int ce_id)
++{
++	return ath10k_ce_dest_ring_read_index_get(ar,
++						  ath10k_ce_base_address(ar, ce_id));
++}
++EXPORT_SYMBOL(ath10k_ce_dest_ring_read_index);
++
++void ath10k_ce_dest_ring_write_index(struct ath10k *ar, int ce_id,
++					 unsigned int idx)
++{
++	ath10k_ce_dest_ring_write_index_set(ar,
++					    ath10k_ce_base_address(ar, ce_id),
++					    idx);
++}
++EXPORT_SYMBOL(ath10k_ce_dest_ring_write_index);
++
+ void ath10k_ce_disable_interrupts(struct ath10k *ar)
+ {
+ 	int ce_id;
+--- a/drivers/net/wireless/ath/ath10k/ce.h
++++ b/drivers/net/wireless/ath/ath10k/ce.h
+@@ -256,6 +256,9 @@
+ void ath10k_ce_per_engine_service_any(struct ath10k *ar);
+ void ath10k_ce_per_engine_service(struct ath10k *ar, unsigned int ce_id);
+ void ath10k_ce_disable_interrupt(struct ath10k *ar, int ce_id);
++u32 ath10k_ce_dest_ring_read_index(struct ath10k *ar, int ce_id);
++void ath10k_ce_dest_ring_write_index(struct ath10k *ar, int ce_id,
++					unsigned int idx);
+ void ath10k_ce_disable_interrupts(struct ath10k *ar);
+ void ath10k_ce_enable_interrupt(struct ath10k *ar, int ce_id);
+ void ath10k_ce_enable_interrupts(struct ath10k *ar);
+--- a/drivers/net/wireless/ath/ath10k/pci.c
++++ b/drivers/net/wireless/ath/ath10k/pci.c
+@@ -23,6 +23,7 @@
+ #include "htc.h"
+ 
+ #include "ce.h"
++#include "nss_ol.h"
+ #include "pci.h"
+ 
+ enum ath10k_pci_reset_mode {
+@@ -832,8 +833,31 @@
+ 	if (!ce_pipe->dest_ring)
+ 		return;
+ 
++	/* NSS OL: after the Q point CE5 dest belongs to NSS and
++	 * must never be reposted by the host (this also covers
++	 * the rx_post_retry timer, which funnels through here).
++	 * During birth, cap CE5 posting at a few buffers: HTT
++	 * version response still needs a host buffer, but the
++	 * ring must be reclaimable to empty at the Q point
++	 * instead of holding 512 host skbs. */
++	if (pipe->pipe_num == 5 && ath10k_nss_ol_quiesced(ar))
++		return;
++
+ 	spin_lock_bh(&ce->ce_lock);
+ 	num = __ath10k_ce_rx_num_free_bufs(ce_pipe);
++	if (pipe->pipe_num == 5 && ath10k_nss_ol_birth(ar)) {
++		struct ath10k_ce_ring *ring = ce_pipe->dest_ring;
++		unsigned int posted = (ring->write_index -
++				       ring->sw_index) &
++				      ring->nentries_mask;
++
++		if (posted >= 8) {
++			spin_unlock_bh(&ce->ce_lock);
++			return;
++		}
++		/* loop below posts num+1 buffers */
++		num = min(num, (int)(8 - posted - 1));
++	}
+ 	spin_unlock_bh(&ce->ce_lock);
+ 
+ 	while (num >= 0) {
+@@ -1315,9 +1339,12 @@
+ static void ath10k_pci_htt_htc_rx_cb(struct ath10k_ce_pipe *ce_state)
+ {
+ 	/* CE4 polling needs to be done whenever CE pipe which transports
+-	 * HTT Rx (target->host) is processed.
++	 * HTT Rx (target->host) is processed.  NSS OL: after the
++	 * Q point CE4 completions belong to NSS; polling here
++	 * would recycle NSS descriptors and move sw_index.
+ 	 */
+-	ath10k_ce_per_engine_service(ce_state->ar, 4);
++	if (!ath10k_nss_ol_quiesced(ce_state->ar))
++		ath10k_ce_per_engine_service(ce_state->ar, 4);
+ 
+ 	ath10k_pci_process_rx_cb(ce_state, ath10k_htc_rx_completion_handler);
+ }
+@@ -1358,9 +1385,12 @@
+ static void ath10k_pci_htt_rx_cb(struct ath10k_ce_pipe *ce_state)
+ {
+ 	/* CE4 polling needs to be done whenever CE pipe which transports
+-	 * HTT Rx (target->host) is processed.
++	 * HTT Rx (target->host) is processed.  NSS OL: after the
++	 * Q point CE4 completions belong to NSS; polling here
++	 * would recycle NSS descriptors and move sw_index.
+ 	 */
+-	ath10k_ce_per_engine_service(ce_state->ar, 4);
++	if (!ath10k_nss_ol_quiesced(ce_state->ar))
++		ath10k_ce_per_engine_service(ce_state->ar, 4);
+ 
+ 	ath10k_pci_process_htt_rx_cb(ce_state, ath10k_pci_htt_rx_deliver);
+ }
+@@ -1810,6 +1840,10 @@
+ 
+ 	ath10k_dbg(ar, ATH10K_DBG_PCI, "pci hif send complete check\n");
+ 
++	/* NSS OL: CE4 completion polling is NSS's after Q. */
++	if (pipe == 4 && ath10k_nss_ol_quiesced(ar))
++		return;
++
+ 	if (!force) {
+ 		int resources;
+ 		/*

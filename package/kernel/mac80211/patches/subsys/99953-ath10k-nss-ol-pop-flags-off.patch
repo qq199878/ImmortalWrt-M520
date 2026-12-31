@@ -1,0 +1,48 @@
+--- a/drivers/net/wireless/ath/ath10k/htt_tx.c
++++ b/drivers/net/wireless/ath/ath10k/htt_tx.c
+@@ -886,12 +886,39 @@ static int ath10k_htt_send_rx_ring_cfg_32(struct ath10k_htt *htt)
+ 	flags |= HTT_RX_RING_FLAGS_MSDU_END;
+ 	flags |= HTT_RX_RING_FLAGS_RX_ATTENTION;
+ 	flags |= HTT_RX_RING_FLAGS_FRAG_INFO;
+-	flags |= HTT_RX_RING_FLAGS_UNICAST_RX;
+-	flags |= HTT_RX_RING_FLAGS_MULTICAST_RX;
+-	flags |= HTT_RX_RING_FLAGS_CTRL_RX;
+-	if (!ar->dev || strcmp(dev_name(ar->dev), "0000:01:00.0"))
++	/* pop2 (99953 variant): single variable vs pop
++	 * p1 (all else f2 verbatim: 99945/99951/99952/
++	 * fill512/pair+scan_fake unchanged).  Pop p1
++	 * cleared UNICAST/MULTICAST/CTRL/NULL/PHY_DATA
++	 * (MGMT already cleared by 99945), flags
++	 * 0x03ff: survived 1500s no trap but ce_total
++	 * stalled at 274 (282 in shutdown tail), short
++	 * of the ce510 slot-2 criterion, so 99952 was
++	 * neither proven nor falsified.  Pop2 restores
++	 * UNICAST_RX only (bit10) for the 5GHz radio,
++	 * still clearing MULTICAST/CTRL/NULL/PHY_DATA
++	 * (MGMT still cleared by 99945), flags 0x07ff,
++	 * to restore a ce event source via known-peer
++	 * RX_IND (which carries the NSS refill tail)
++	 * while keeping ambient ctrl/null/phy/multicast
++	 * pop cut.  Event-driven criterion ce_total
++	 * >520 (past ce510 second lap = 99952 slot-2
++	 * fix holds); slot-2 family trap PC=40014A9C
++	 * at ce510 = NSS-side slot state; accum trap
++	 * PC=40017930 pre-empting = UNICAST pop source
++	 * restored.  2.4GHz flags untouched. */
++	if (ar->dev && !strcmp(dev_name(ar->dev), "0000:01:00.0")) {
++		flags |= HTT_RX_RING_FLAGS_UNICAST_RX;
++		ath10k_info(ar,
++			    "nss_ol pop-flags-off pci=%s flags=0x%04x\n",
++			    dev_name(ar->dev), flags);
++	} else {
++		flags |= HTT_RX_RING_FLAGS_UNICAST_RX;
++		flags |= HTT_RX_RING_FLAGS_MULTICAST_RX;
++		flags |= HTT_RX_RING_FLAGS_CTRL_RX;
+ 		flags |= HTT_RX_RING_FLAGS_MGMT_RX;
+-	flags |= HTT_RX_RING_FLAGS_NULL_RX;
+-	flags |= HTT_RX_RING_FLAGS_PHY_DATA_RX;
++		flags |= HTT_RX_RING_FLAGS_NULL_RX;
++		flags |= HTT_RX_RING_FLAGS_PHY_DATA_RX;
++	}
+ 
+ 	fw_idx = __le32_to_cpu(*htt->rx_ring.alloc_idx.vaddr);

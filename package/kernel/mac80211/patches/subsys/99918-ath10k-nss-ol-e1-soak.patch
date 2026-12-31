@@ -1,0 +1,387 @@
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.c
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c
+@@ -25,6 +25,7 @@
+ #include <linux/etherdevice.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/delay.h>
++#include <linux/ktime.h>
+ #include <linux/netdevice.h>
+ 
+ #include "core.h"
+@@ -414,6 +415,223 @@
+ 	dst->base_addr_owner_space = (u32)(uintptr_t)ring->base_addr_owner_space;
+ }
+ 
++/* ---- E1 graded soak ladder (stage16-structural) -------------------
++ * Diagnostic only, on top of the countermeasure-5 composition
++ * (target_type=9, CE5 hw_index=2, HTT ring 1024/fill 1000,
++ * qstate=0 by script).  Each of the six handover messages is
++ * followed, after its ACK, by a 2 s soak; after the last one
++ * (RRA_FREELIST) there is a further 5 s final pause before
++ * "handover complete" is printed and control returns to
++ * ath10k_core_start().  The soak REPLACES the countermeasure-2
++ * mdelay(100) pacing (it does not stack on it): a 2 s gap is a
++ * strict superset of the ~100 ms umac pacing, and keeping a
++ * 100 ms busy-wait inside the observation window would only
++ * burn a CPU and blur the begin/done timestamps.  msleep (not
++ * mdelay) is used: this runs in process context under
++ * conf_mutex, send_sync already sleeps waiting for ACKs, and
++ * a 2-5 s busy-wait would risk watchdog/softlockup noise.
++ * Every soak/pause boundary logs a field dump so a firmware
++ * crash can be attributed to one step, to the final pause
++ * (terminal-state combination, host still parked in
++ * core_start), or to host activity after the return
++ * (host-marker lines from core.c).  Dumps are read-only:
++ * CE registers via the bus read32 op at the offsets already
++ * read safely from debugfs in the E0 baseline (qcax_ce_regs
++ * field offsets 0x00..0x50 set), cached ring indices (host
++ * copies, stale by design after handover -- the *_reg values
++ * are the live ones), the DDR/register dest read index via
++ * the existing ath10k_ce_dest_ring_read_index() helper, and
++ * the HTT alloc_idx coherent word.  No register writes.
++ */
++#define ATH10K_NSS_OL_E1_SOAK_MS		2000
++#define ATH10K_NSS_OL_E1_FINAL_PAUSE_MS		5000
++
++static u32 ath10k_nss_ol_e1_ce_read(struct ath10k *ar, u32 ctrl_addr,
++				    u32 offset)
++{
++	struct ath10k_ce *ce = ath10k_ce_priv(ar);
++
++	if (!ce->bus_ops || !ce->bus_ops->read32)
++		return ~0U;
++	return ce->bus_ops->read32(ar, ctrl_addr + offset);
++}
++
++static void ath10k_nss_ol_e1_dump(struct ath10k *ar, const char *tag,
++				  unsigned int step, const char *name)
++{
++	struct ath10k_ce *ce = ath10k_ce_priv(ar);
++	struct ath10k_ce_pipe *ce4p = &ce->ce_states[4];
++	struct ath10k_ce_pipe *ce5p = &ce->ce_states[5];
++	struct ath10k_ce_ring *ce4s = ce4p->src_ring;
++	struct ath10k_ce_ring *ce4d = ce4p->dest_ring;
++	struct ath10k_ce_ring *ce5s = ce5p->src_ring;
++	struct ath10k_ce_ring *ce5d = ce5p->dest_ring;
++	u32 ce4_sr_wr = ~0U, ce4_srri = ~0U, ce4_dst_wr = ~0U;
++	u32 ce4_drri_reg = ~0U, ce5_sr_wr = ~0U, ce5_srri = ~0U;
++	u32 ce5_dst_wr = ~0U, ce5_drri_reg = ~0U;
++	u32 ce4_drri, ce5_drri, alloc_idx = ~0U;
++	bool alloc_valid = !!ar->htt.rx_ring.alloc_idx.vaddr;
++
++	if (ar->hw_ce_regs) {
++		ce4_sr_wr = ath10k_nss_ol_e1_ce_read(
++			ar, ce4p->ctrl_addr,
++			ar->hw_ce_regs->sr_wr_index_addr);
++		ce4_srri = ath10k_nss_ol_e1_ce_read(
++			ar, ce4p->ctrl_addr,
++			ar->hw_ce_regs->current_srri_addr);
++		ce4_dst_wr = ath10k_nss_ol_e1_ce_read(
++			ar, ce4p->ctrl_addr,
++			ar->hw_ce_regs->dst_wr_index_addr);
++		ce4_drri_reg = ath10k_nss_ol_e1_ce_read(
++			ar, ce4p->ctrl_addr,
++			ar->hw_ce_regs->current_drri_addr);
++		ce5_sr_wr = ath10k_nss_ol_e1_ce_read(
++			ar, ce5p->ctrl_addr,
++			ar->hw_ce_regs->sr_wr_index_addr);
++		ce5_srri = ath10k_nss_ol_e1_ce_read(
++			ar, ce5p->ctrl_addr,
++			ar->hw_ce_regs->current_srri_addr);
++		ce5_dst_wr = ath10k_nss_ol_e1_ce_read(
++			ar, ce5p->ctrl_addr,
++			ar->hw_ce_regs->dst_wr_index_addr);
++		ce5_drri_reg = ath10k_nss_ol_e1_ce_read(
++			ar, ce5p->ctrl_addr,
++			ar->hw_ce_regs->current_drri_addr);
++	}
++	ce4_drri = ath10k_ce_dest_ring_read_index(ar, 4);
++	ce5_drri = ath10k_ce_dest_ring_read_index(ar, 5);
++	if (alloc_valid)
++		alloc_idx = le32_to_cpu(
++			READ_ONCE(*ar->htt.rx_ring.alloc_idx.vaddr));
++
++	/* *_c = cached host index (stale after handover);
++	 * *_reg / ce*_drri = live hardware/DDR readback. */
++	ath10k_info(ar,
++		    "nss_ol E1 %s step=%u name=%s t_ms=%lld "
++		    "ce4_sr_sw_c=%u ce4_sr_write_c=%u ce4_sr_hw_c=%u "
++		    "ce4_sr_wr_reg=%u ce4_srri_reg=%u "
++		    "ce4_dst_wr_reg=%u ce4_drri_reg=%u ce4_drri=%u "
++		    "ce4_dst_delta=%u "
++		    "ce5_src_sw_c=%u ce5_src_write_c=%u "
++		    "ce5_dst_sw_c=%u ce5_dst_write_c=%u ce5_dst_hw_c=%u "
++		    "ce5_sr_wr_reg=%u ce5_srri_reg=%u "
++		    "ce5_dst_wr_reg=%u ce5_drri_reg=%u ce5_drri=%u "
++		    "ce5_dst_delta=%u "
++		    "alloc_idx=%u alloc_valid=%u fill_cnt=%d "
++		    "rx_size=%d pending_tx=%d\n",
++		    tag, step, name, ktime_to_ms(ktime_get()),
++		    ce4s ? ce4s->sw_index : ~0U,
++		    ce4s ? ce4s->write_index : ~0U,
++		    ce4s ? ce4s->hw_index : ~0U,
++		    ce4_sr_wr, ce4_srri, ce4_dst_wr, ce4_drri_reg,
++		    ce4_drri,
++		    ce4d ? (ce4_dst_wr - ce4_drri) &
++				   ce4d->nentries_mask : ~0U,
++		    ce5s ? ce5s->sw_index : ~0U,
++		    ce5s ? ce5s->write_index : ~0U,
++		    ce5d ? ce5d->sw_index : ~0U,
++		    ce5d ? ce5d->write_index : ~0U,
++		    ce5d ? ce5d->hw_index : ~0U,
++		    ce5_sr_wr, ce5_srri, ce5_dst_wr, ce5_drri_reg,
++		    ce5_drri,
++		    ce5d ? (ce5_dst_wr - ce5_drri) &
++				   ce5d->nentries_mask : ~0U,
++		    alloc_idx, alloc_valid,
++		    ar->htt.rx_ring.fill_cnt, ar->htt.rx_ring.size,
++		    ar->htt.num_pending_tx);
++}
++
++/* Quiesce-moment CE4/CE5 register baseline: exactly the offset
++ * set read safely via debugfs in the E0 baseline, taken through
++ * the hw_ce_regs field offsets (qcax: sr_base 0x00, sr_size
++ * 0x04, dr_base 0x08, dr_size 0x0c, ctrl1 0x10, ce_cmd 0x18,
++ * host_ie 0x2c, wm_ie 0x30, misc_ie 0x34, misc 0x38, sr_wr
++ * 0x3c, dst_wr 0x40, srri 0x44, drri 0x48, src_wm 0x4c,
++ * dst_wm 0x50).  Unknown offsets are not read.  This closes
++ * the CE4 dest pre-post depth (+39/+40) question at the exact
++ * handover snapshot moment. */
++static void ath10k_nss_ol_e1_baseline(struct ath10k *ar)
++{
++	struct ath10k_ce *ce = ath10k_ce_priv(ar);
++	const struct ath10k_hw_ce_regs *r = ar->hw_ce_regs;
++	int id;
++
++	if (!r)
++		return;
++	for (id = 4; id <= 5; id++) {
++		u32 ctrl = ce->ce_states[id].ctrl_addr;
++
++		ath10k_info(ar,
++			    "nss_ol E1 quiesce-baseline ce=%d ctrl=%x "
++			    "t_ms=%lld sr_base=%08x sr_size=%08x "
++			    "dr_base=%08x dr_size=%08x ctrl1=%08x "
++			    "ce_cmd=%08x host_ie=%08x wm_ie=%08x "
++			    "misc_ie=%08x misc=%08x sr_wr=%08x "
++			    "dst_wr=%08x srri=%08x drri=%08x "
++			    "src_wm=%08x dst_wm=%08x\n",
++			    id, ctrl, ktime_to_ms(ktime_get()),
++			    ath10k_nss_ol_e1_ce_read(ar, ctrl,
++						     r->sr_base_addr_lo),
++			    ath10k_nss_ol_e1_ce_read(ar, ctrl,
++						     r->sr_size_addr),
++			    ath10k_nss_ol_e1_ce_read(ar, ctrl,
++						     r->dr_base_addr_lo),
++			    ath10k_nss_ol_e1_ce_read(ar, ctrl,
++						     r->dr_size_addr),
++			    r->ctrl1_regs ?
++				    ath10k_nss_ol_e1_ce_read(
++					    ar, ctrl, r->ctrl1_regs->addr) :
++				    ~0U,
++			    ath10k_nss_ol_e1_ce_read(ar, ctrl,
++						     r->ce_cmd_addr),
++			    ath10k_nss_ol_e1_ce_read(ar, ctrl,
++						     r->host_ie_addr),
++			    r->wm_regs ?
++				    ath10k_nss_ol_e1_ce_read(
++					    ar, ctrl, r->wm_regs->addr) :
++				    ~0U,
++			    ath10k_nss_ol_e1_ce_read(ar, ctrl,
++						     r->misc_ie_addr),
++			    r->misc_regs ?
++				    ath10k_nss_ol_e1_ce_read(
++					    ar, ctrl, r->misc_regs->addr) :
++				    ~0U,
++			    ath10k_nss_ol_e1_ce_read(ar, ctrl,
++						     r->sr_wr_index_addr),
++			    ath10k_nss_ol_e1_ce_read(ar, ctrl,
++						     r->dst_wr_index_addr),
++			    ath10k_nss_ol_e1_ce_read(ar, ctrl,
++						     r->current_srri_addr),
++			    ath10k_nss_ol_e1_ce_read(ar, ctrl,
++						     r->current_drri_addr),
++			    r->wm_srcr ?
++				    ath10k_nss_ol_e1_ce_read(
++					    ar, ctrl, r->wm_srcr->addr) :
++				    ~0U,
++			    r->wm_dstr ?
++				    ath10k_nss_ol_e1_ce_read(
++					    ar, ctrl, r->wm_dstr->addr) :
++				    ~0U);
++	}
++}
++
++static void ath10k_nss_ol_e1_soak(struct ath10k *ar, unsigned int step,
++				  const char *name)
++{
++	ath10k_nss_ol_e1_dump(ar, "soak-begin", step, name);
++	msleep(ATH10K_NSS_OL_E1_SOAK_MS);
++	ath10k_nss_ol_e1_dump(ar, "soak-done", step, name);
++}
++
++/* Host-activity markers after the handover return (core.c).
++ * Gated on handed-over so the default-off / non-OL path stays
++ * silent and byte-identical in behaviour. */
++void ath10k_nss_ol_e1_host_marker(struct ath10k *ar, const char *name)
++{
++	if (ath10k_nss_ol_handed_over(ar))
++		ath10k_nss_ol_e1_dump(ar, "host-marker", 0, name);
++}
++
+ /* Send one wifi_if message and wait for its ACK.  Returns 0 on
+  * ACK, -EIO on a clean firmware reject, -ETIMEDOUT when the
+  * firmware state afterwards is unknown (caller must treat that
+@@ -945,6 +1163,9 @@
+ 		    "nss_ol quiesced: CE4 src %u/%u CE5 dest %u/%u alloc_idx 0\n",
+ 		    ce4->sw_index, ce4->write_index,
+ 		    ce5->sw_index, ce5->write_index);
++	/* E1: full CE4/CE5 register baseline at the quiesce
++	 * snapshot moment (read-only, E0-proven offsets). */
++	ath10k_nss_ol_e1_baseline(ar);
+ 	return 0;
+ }
+ 
+@@ -1054,12 +1275,10 @@
+ 	if (ret)
+ 		goto err_unregister;
+ 	radio->init_sent = true;
+-	/* umac paces handover msgs ~100ms apart (busy wait);
+-	 * order unchanged: this fw state gate requires
+-	 * INIT -> POST_RECV -> HTT -> TX (POST_RECV last
+-	 * as in umac would be rejected).  Timing only. */
+-	mdelay(100);
+-	ath10k_info(ar, "nss_ol timing gap after INIT mdelay100 done\n");
++	/* E1 soak step 1/6 after INIT ACK.  Replaces the
++	 * countermeasure-2 mdelay(100) pacing (2 s >> 100 ms,
++	 * order unchanged: INIT -> POST_RECV -> HTT -> TX). */
++	ath10k_nss_ol_e1_soak(ar, 1, "INIT");
+ 
+ 	/* POST_RECV: payload all zero, len = init_msg (umac).
+ 	 * Point of no return: mark handed-over before issuing it,
+@@ -1072,9 +1291,9 @@
+ 				      sizeof(msg->msg.initmsg));
+ 	if (ret)
+ 		goto err_stop_reset;
+-	/* timing only: umac ~100ms pacing, see INIT gap */
+-	mdelay(100);
+-	ath10k_info(ar, "nss_ol timing gap after POST_RECV mdelay100 done\n");
++	/* E1 soak step 2/6 after POST_RECV ACK (replaces
++	 * mdelay(100) pacing, see INIT soak). */
++	ath10k_nss_ol_e1_soak(ar, 2, "POST_RECV");
+ 
+ 	memset(msg, 0, sizeof(*msg));
+ 	msg->msg.httinitmsg.radio_id = radio->radio_id;
+@@ -1103,9 +1322,9 @@
+ 				      sizeof(msg->msg.httinitmsg));
+ 	if (ret)
+ 		goto err_stop_reset;
+-	/* timing only: umac ~100ms pacing, see INIT gap */
+-	mdelay(100);
+-	ath10k_info(ar, "nss_ol timing gap after HTT_INIT mdelay100 done\n");
++	/* E1 soak step 3/6 after HTT_INIT ACK (replaces
++	 * mdelay(100) pacing, see INIT soak). */
++	ath10k_nss_ol_e1_soak(ar, 3, "HTT_INIT");
+ 
+ 	memset(msg, 0, sizeof(*msg));
+ 	/* radio_id and tx_desc_array stay 0: stock umac behaviour */
+@@ -1124,9 +1343,9 @@
+ 				      sizeof(msg->msg.pdevtxinitmsg));
+ 	if (ret)
+ 		goto err_stop_reset;
+-	/* timing only: umac ~100ms pacing, see INIT gap */
+-	mdelay(100);
+-	ath10k_info(ar, "nss_ol timing gap after TX_INIT mdelay100 done\n");
++	/* E1 soak step 4/6 after TX_INIT ACK (replaces
++	 * mdelay(100) pacing, see INIT soak). */
++	ath10k_nss_ol_e1_soak(ar, 4, "TX_INIT");
+ 
+ 	memset(msg, 0, sizeof(*msg));
+ 	msg->msg.peer_freelist_append.addr = (u32)radio->peer_pool_paddr;
+@@ -1137,9 +1356,9 @@
+ 				      sizeof(msg->msg.peer_freelist_append));
+ 	if (ret)
+ 		goto err_stop_reset;
+-	/* timing only: umac ~100ms pacing, see INIT gap */
+-	mdelay(100);
+-	ath10k_info(ar, "nss_ol timing gap after PEER_FREELIST mdelay100 done\n");
++	/* E1 soak step 5/6 after PEER_FREELIST ACK (replaces
++	 * mdelay(100) pacing, see INIT soak). */
++	ath10k_nss_ol_e1_soak(ar, 5, "PEER_FREELIST");
+ 
+ 	memset(msg, 0, sizeof(*msg));
+ 	msg->msg.rx_reorder_array_freelist_append.addr =
+@@ -1154,8 +1373,26 @@
+ 	if (ret)
+ 		goto err_stop_reset;
+ 
++	/* E1 soak step 6/6 after RRA_FREELIST ACK (this step had
++	 * no pacing gap before; the soak is new here). */
++	ath10k_nss_ol_e1_soak(ar, 6, "RRA_FREELIST");
++
++	/* E1 final pause: all six messages ACKed, terminal state
++	 * reached, but "handover complete" not yet printed and
++	 * host still parked inside ath10k_core_start() -- no
++	 * debug_start / target-log / leds / mac80211 activity
++	 * yet.  A crash in this window convicts the terminal
++	 * state combination itself; surviving it and crashing
++	 * after the host-marker lines convicts host follow-up. */
++	ath10k_nss_ol_e1_dump(ar, "final-pause-begin", 6,
++			      "RRA_FREELIST");
++	msleep(ATH10K_NSS_OL_E1_FINAL_PAUSE_MS);
++	ath10k_nss_ol_e1_dump(ar, "final-pause-done", 6,
++			      "RRA_FREELIST");
++
+ 	ath10k_info(ar, "nss_ol handover complete radio_id=%u stage=%d\n",
+ 		    radio->radio_id, radio->stage);
++	ath10k_nss_ol_e1_host_marker(ar, "return-to-core_start");
+ 	kfree(msg);
+ 	return 0;
+ 
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.h
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.h
+@@ -56,6 +56,7 @@
+ int ath10k_nss_ol_radio_begin(struct ath10k *ar);
+ int ath10k_nss_ol_bank_cfg(struct ath10k *ar);
+ int ath10k_nss_ol_radio_init(struct ath10k *ar);
++void ath10k_nss_ol_e1_host_marker(struct ath10k *ar, const char *name);
+ void ath10k_nss_ol_radio_deinit(struct ath10k *ar);
+ void ath10k_nss_ol_radio_deinit_post(struct ath10k *ar);
+ bool ath10k_nss_ol_recovery_blocked(struct ath10k *ar);
+@@ -111,6 +112,10 @@
+ {
+ 	return 0;
+ }
++static inline void ath10k_nss_ol_e1_host_marker(struct ath10k *ar,
++						const char *name)
++{
++}
+ static inline void ath10k_nss_ol_radio_deinit(struct ath10k *ar)
+ {
+ }
+--- a/drivers/net/wireless/ath/ath10k/core.c
++++ b/drivers/net/wireless/ath/ath10k/core.c
+@@ -3354,16 +3354,23 @@
+ 	if (status)
+ 		goto err_hif_stop;
+ 
++	/* E1: host follow-up markers (silent unless handed over) */
++	ath10k_nss_ol_e1_host_marker(ar, "core_start-after-debug_start");
++
+ 	status = ath10k_hif_set_target_log_mode(ar, fw_diag_log);
+ 	if (status && status != -EOPNOTSUPP) {
+ 		ath10k_warn(ar, "set target log mode failed: %d\n", status);
+ 		goto err_hif_stop;
+ 	}
+ 
++	ath10k_nss_ol_e1_host_marker(ar,
++				     "core_start-after-target_log_mode");
++
+ 	status = ath10k_leds_start(ar);
+ 	if (status)
+ 		goto err_hif_stop;
+ 
++	ath10k_nss_ol_e1_host_marker(ar, "core_start-return");
+ 	return 0;
+ 
+ err_hif_stop:

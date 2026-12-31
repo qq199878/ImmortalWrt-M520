@@ -1,0 +1,22 @@
+--- a/drivers/net/wireless/ath/ath10k/htt_tx.c
++++ b/drivers/net/wireless/ath/ath10k/htt_tx.c
+@@ -1226,3 +1226,19 @@ int ath10k_htt_mgmt_tx(struct ath10k_htt *htt, struct sk_buff *msdu)
+ 	}
+ 
++	/* unsup (99942 log-only variant): probe resp suppression REMOVED.
++	 * Log probe resp submits on quiesced radio,
++	 * fall through (99940 trunc still applies
++	 * until chain step 5). Chain step 3. */
++	if (ath10k_nss_ol_quiesced(ar) &&
++	    ieee80211_is_probe_resp(hdr->frame_control)) {
++		static atomic_t presp_pass_cnt = ATOMIC_INIT(0);
++		int n = atomic_inc_return(&presp_pass_cnt);
++	
++		if (n <= 4096)
++			ath10k_info(ar,
++				    "nss_ol probe-resp-pass n=%d len=%u\n",
++				    n, msdu->len);
++		/* unsup: NO suppression; probe resp sent */
++	}
++
+ 	/* mgmt2 (99940): single variable vs fill2 run.

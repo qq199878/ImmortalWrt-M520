@@ -19,6 +19,7 @@ on:
       - 'target/linux/**'
       - 'package/qca-nss/**'
       - 'package/kernel/qca-nss-dp/**'
+      - 'package/kernel/mac80211/**'
       - 'nss-dl/**'
 
 concurrency:
@@ -224,6 +225,7 @@ jobs:
             bin/targets/ipq806x/generic/packages/kmod-qca-nss-*.apk
             bin/targets/ipq806x/generic/packages/*.ipk
             bin/targets/ipq806x/generic/kmods/**/*.ko
+            build_dir/target-*/linux-*/mac80211-*/backports-*/drivers/net/wireless/ath/ath10k/ath10k_core.ko
           if-no-files-found: warn
       - name: 上传固件产物
         if: always()

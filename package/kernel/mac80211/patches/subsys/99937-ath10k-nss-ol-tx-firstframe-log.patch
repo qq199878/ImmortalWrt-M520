@@ -1,0 +1,51 @@
+--- a/drivers/net/wireless/ath/ath10k/mac.c	2026-12-30 19:08:42.955688390 +0000
++++ b/drivers/net/wireless/ath/ath10k/mac.c	2026-12-30 19:08:42.992749695 +0000
+@@ -4197,6 +4197,29 @@
+ 	struct ath10k_htt *htt = &ar->htt;
+ 	int ret = -EINVAL;
+ 
++	/* tx (99937): first-frame log after handover.
++	 * repro5 trapped NSS ~6s after vdev_start with
++	 * pending_tx=0 and no host TX log; mgmt reroute
++	 * and gate drops were both silent.  Log first 64
++	 * submits on quiesced radio: txpath/fc/len only,
++	 * no functional change. */
++	if (ath10k_nss_ol_quiesced(ar)) {
++		static atomic_t tx_log_cnt = ATOMIC_INIT(0);
++		int n = atomic_inc_return(&tx_log_cnt);
++
++		if (n <= 4096) { /* long: capture trigger frame */
++			struct ieee80211_hdr *hdr =
++				(struct ieee80211_hdr *)skb->data;
++			u16 fc = skb->len >= 2 ?
++				__le16_to_cpu(hdr->frame_control) : 0;
++
++			ath10k_info(ar,
++				    "nss_ol tx-firstframe n=%d txmode=%d txpath=%d fc=0x%04x len=%u mgmt_enabled=%d\n",
++				    n, txmode, txpath, fc, skb->len,
++				    ath10k_nss_ol_mgmt_enabled(ar));
++		}
++	}
++
+ 	/* NSS OL Q point passed: CE4 src belongs to NSS.  Data
+ 	 * frames must stop here (OL-vif data leaves via
+ 	 * wifi_vdev xmit, mac80211 TX hijack not in this
+@@ -6622,6 +6645,18 @@
+ 
+ 	mutex_lock(&ar->conf_mutex);
+ 	ath10k_nss_ol_e1_host_marker(ar, "mac-bss_info_changed-entry");
++	/* tx (99937 long): bss-info rate-limited (spam). */
++	if (ath10k_nss_ol_quiesced(ar)) {
++		static atomic_t bss_log_cnt = ATOMIC_INIT(0);
++		int bn = atomic_inc_return(&bss_log_cnt);
++
++		if (bn <= 8 || bn % 50 == 0)
++			ath10k_info(ar,
++				    "nss_ol tx-bss-info n=%d vdev=%u changed=0x%llx enable_beacon=%d beacon_int=%d is_up=%d\n",
++				    bn, arvif->vdev_id, (unsigned long long)changed,
++				    info->enable_beacon, info->beacon_int,
++				    arvif->is_up);
++	}
+ 
+ 	if (changed & BSS_CHANGED_IBSS)
+ 		ath10k_control_ibss(arvif, vif);

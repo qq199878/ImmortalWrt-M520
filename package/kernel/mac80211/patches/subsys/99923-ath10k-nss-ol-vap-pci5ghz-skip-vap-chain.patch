@@ -1,0 +1,323 @@
+diff -ruN a/drivers/net/wireless/ath/ath10k/mac.c b/drivers/net/wireless/ath/ath10k/mac.c
+--- a/drivers/net/wireless/ath/ath10k/mac.c	2026-12-30 13:27:34.898271192 +0000
++++ b/drivers/net/wireless/ath/ath10k/mac.c	2026-12-30 13:27:55.018184423 +0000
+@@ -5931,7 +5931,22 @@
+ 	}
+ 	ath10k_nss_ol_e1_host_marker(ar, "mac-after-vdev_create");
+ 
+-	if (test_bit(WMI_SERVICE_VDEV_DISABLE_4_ADDR_SRC_LRN_SUPPORT,
++	if (ath10k_nss_ol_handed_over(ar)) {
++		/* vap案 (stage17-hostact): batch-skip the whole
++		 * add_interface firmware-facing chain after
++		 * vdev_create when handed over (keeps pktlog/leds/
++		 * pmf/batch-mac skips); per-item log, cond= shows
++		 * whether it would have fired.  peer_create is KEPT:
++		 * lifecycle-class WMI like vdev_create (which
++		 * survived), unlike the param-set class that kept
++		 * igniting; the AP self-peer also provides
++		 * arvif->peer_id for mgmt TX.  Markers bracket it.
++		 */
++		ath10k_info(ar,
++			    "nss_ol vap disable_4addr skipped handed_over cond=%d\n",
++			    test_bit(WMI_SERVICE_VDEV_DISABLE_4_ADDR_SRC_LRN_SUPPORT,
++				     ar->wmi.svc_map));
++	} else if (test_bit(WMI_SERVICE_VDEV_DISABLE_4_ADDR_SRC_LRN_SUPPORT,
+ 		     ar->wmi.svc_map)) {
+ 		vdev_param = ar->wmi.vdev_param->disable_4addr_src_lrn;
+ 		ret = ath10k_wmi_vdev_set_param(ar, arvif->vdev_id, vdev_param,
+@@ -5950,21 +5965,41 @@
+ 	/* It makes no sense to have firmware do keepalives. mac80211 already
+ 	 * takes care of this with idle connection polling.
+ 	 */
+-	ret = ath10k_mac_vif_disable_keepalive(arvif);
+-	if (ret) {
+-		ath10k_warn(ar, "failed to disable keepalive on vdev %i: %d\n",
+-			    arvif->vdev_id, ret);
+-		goto err_vdev_delete;
++	if (ath10k_nss_ol_handed_over(ar)) {
++		ath10k_info(ar,
++			    "nss_ol vap keepalive skipped handed_over cond=%d\n",
++			    arvif->vdev_type == WMI_VDEV_TYPE_STA &&
++			    test_bit(WMI_SERVICE_STA_KEEP_ALIVE,
++				     ar->wmi.svc_map));
++		ret = 0;
++	} else {
++		ret = ath10k_mac_vif_disable_keepalive(arvif);
++		if (ret) {
++			ath10k_warn(ar, "failed to disable keepalive on vdev %i: %d\n",
++				    arvif->vdev_id, ret);
++			goto err_vdev_delete;
++		}
+ 	}
+ 
+ 	arvif->def_wep_key_idx = -1;
+ 
+-	ath10k_update_vif_offload(hw, vif);
++	if (ath10k_nss_ol_handed_over(ar)) {
++		ath10k_info(ar,
++			    "nss_ol vap offload skipped handed_over\n");
++	} else {
++		ath10k_update_vif_offload(hw, vif);
++	}
+ 
+ 	/* Configuring number of spatial stream for monitor interface is causing
+ 	 * target assert in qca9888 and qca6174.
+ 	 */
+-	if (ar->cfg_tx_chainmask && (vif->type != NL80211_IFTYPE_MONITOR)) {
++	if (ath10k_nss_ol_handed_over(ar)) {
++		ath10k_info(ar,
++			    "nss_ol vap nss_param skipped handed_over cond=%d chainmask=0x%x\n",
++			    !!(ar->cfg_tx_chainmask &&
++			       vif->type != NL80211_IFTYPE_MONITOR),
++			    ar->cfg_tx_chainmask);
++	} else if (ar->cfg_tx_chainmask && (vif->type != NL80211_IFTYPE_MONITOR)) {
+ 		u16 nss = get_nss_from_chainmask(ar->cfg_tx_chainmask);
+ 
+ 		vdev_param = ar->wmi.vdev_param->nss;
+@@ -5980,8 +6015,10 @@
+ 
+ 	if (arvif->vdev_type == WMI_VDEV_TYPE_AP ||
+ 	    arvif->vdev_type == WMI_VDEV_TYPE_IBSS) {
++		ath10k_nss_ol_e1_host_marker(ar, "mac-before-peer_create");
+ 		ret = ath10k_peer_create(ar, vif, NULL, arvif->vdev_id,
+ 					 vif->addr, WMI_PEER_TYPE_DEFAULT);
++		ath10k_nss_ol_e1_host_marker(ar, "mac-after-peer_create");
+ 		if (ret) {
+ 			ath10k_warn(ar, "failed to create vdev %i peer for AP/IBSS: %d\n",
+ 				    arvif->vdev_id, ret);
+@@ -6007,7 +6044,11 @@
+ 		arvif->peer_id = HTT_INVALID_PEERID;
+ 	}
+ 
+-	if (arvif->vdev_type == WMI_VDEV_TYPE_AP) {
++	if (ath10k_nss_ol_handed_over(ar)) {
++		ath10k_info(ar,
++			    "nss_ol vap kickout skipped handed_over cond=%d\n",
++			    arvif->vdev_type == WMI_VDEV_TYPE_AP);
++	} else if (arvif->vdev_type == WMI_VDEV_TYPE_AP) {
+ 		ret = ath10k_mac_set_kickout(arvif);
+ 		if (ret) {
+ 			ath10k_warn(ar, "failed to set vdev %i kickout parameters: %d\n",
+@@ -6016,7 +6057,11 @@
+ 		}
+ 	}
+ 
+-	if (arvif->vdev_type == WMI_VDEV_TYPE_STA) {
++	if (ath10k_nss_ol_handed_over(ar)) {
++		ath10k_info(ar,
++			    "nss_ol vap sta_ps skipped handed_over cond=%d\n",
++			    arvif->vdev_type == WMI_VDEV_TYPE_STA);
++	} else if (arvif->vdev_type == WMI_VDEV_TYPE_STA) {
+ 		param = WMI_STA_PS_PARAM_RX_WAKE_POLICY;
+ 		value = WMI_STA_PS_RX_WAKE_POLICY_WAKE;
+ 		ret = ath10k_wmi_set_sta_ps_param(ar, arvif->vdev_id,
+@@ -6042,28 +6087,53 @@
+ 		}
+ 	}
+ 
+-	ret = ath10k_mac_set_txbf_conf(arvif);
+-	if (ret) {
+-		ath10k_warn(ar, "failed to set txbf for vdev %d: %d\n",
+-			    arvif->vdev_id, ret);
+-		goto err_peer_delete;
++	if (ath10k_nss_ol_handed_over(ar)) {
++		ath10k_info(ar,
++			    "nss_ol vap txbf skipped handed_over\n");
++		ret = 0;
++	} else {
++		ret = ath10k_mac_set_txbf_conf(arvif);
++		if (ret) {
++			ath10k_warn(ar, "failed to set txbf for vdev %d: %d\n",
++				    arvif->vdev_id, ret);
++			goto err_peer_delete;
++		}
+ 	}
+ 
+-	ret = ath10k_mac_set_rts(arvif, ar->hw->wiphy->rts_threshold);
+-	if (ret) {
+-		ath10k_warn(ar, "failed to set rts threshold for vdev %d: %d\n",
+-			    arvif->vdev_id, ret);
+-		goto err_peer_delete;
++	if (ath10k_nss_ol_handed_over(ar)) {
++		ath10k_info(ar,
++			    "nss_ol vap rts skipped handed_over threshold=%u\n",
++			    ar->hw->wiphy->rts_threshold);
++		ret = 0;
++	} else {
++		ret = ath10k_mac_set_rts(arvif, ar->hw->wiphy->rts_threshold);
++		if (ret) {
++			ath10k_warn(ar, "failed to set rts threshold for vdev %d: %d\n",
++				    arvif->vdev_id, ret);
++			goto err_peer_delete;
++		}
+ 	}
+ 
+ 	arvif->txpower = vif->bss_conf.txpower;
+-	ret = ath10k_mac_txpower_recalc(ar);
+-	if (ret) {
+-		ath10k_warn(ar, "failed to recalc tx power: %d\n", ret);
+-		goto err_peer_delete;
++	if (ath10k_nss_ol_handed_over(ar)) {
++		ath10k_info(ar,
++			    "nss_ol vap txpower skipped handed_over txpower=%d\n",
++			    arvif->txpower);
++		ret = 0;
++	} else {
++		ret = ath10k_mac_txpower_recalc(ar);
++		if (ret) {
++			ath10k_warn(ar, "failed to recalc tx power: %d\n", ret);
++			goto err_peer_delete;
++		}
+ 	}
+ 
+-	if (test_bit(WMI_SERVICE_RTT_RESPONDER_ROLE, ar->wmi.svc_map)) {
++	if (ath10k_nss_ol_handed_over(ar)) {
++		ath10k_info(ar,
++			    "nss_ol vap rtt skipped handed_over cond=%d\n",
++			    test_bit(WMI_SERVICE_RTT_RESPONDER_ROLE,
++				     ar->wmi.svc_map));
++	} else if (test_bit(WMI_SERVICE_RTT_RESPONDER_ROLE, ar->wmi.svc_map)) {
+ 		vdev_param = ar->wmi.vdev_param->rtt_responder_role;
+ 		ret = ath10k_wmi_vdev_set_param(ar, arvif->vdev_id, vdev_param,
+ 						arvif->ftm_responder);
+@@ -6074,7 +6144,11 @@
+ 				    arvif->vdev_id, ret);
+ 	}
+ 
+-	if (vif->type == NL80211_IFTYPE_MONITOR) {
++	if (ath10k_nss_ol_handed_over(ar)) {
++		ath10k_info(ar,
++			    "nss_ol vap monitor skipped handed_over cond=%d\n",
++			    vif->type == NL80211_IFTYPE_MONITOR);
++	} else if (vif->type == NL80211_IFTYPE_MONITOR) {
+ 		ar->monitor_arvif = arvif;
+ 		ret = ath10k_monitor_recalc(ar);
+ 		if (ret) {
+@@ -6083,6 +6157,7 @@
+ 		}
+ 	}
+ 
++	ath10k_nss_ol_e1_host_marker(ar, "mac-after-vap-chain");
+ 	spin_lock_bh(&ar->htt.tx_lock);
+ 	if (!ar->tx_paused)
+ 		ieee80211_wake_queue(ar->hw, arvif->vdev_id);
+@@ -6334,6 +6409,7 @@
+ 	enum nl80211_band band;
+ 
+ 	mutex_lock(&ar->conf_mutex);
++	ath10k_nss_ol_e1_host_marker(ar, "mac-bss_info_changed-entry");
+ 
+ 	if (changed & BSS_CHANGED_IBSS)
+ 		ath10k_control_ibss(arvif, vif);
+@@ -9222,6 +9298,7 @@
+ 	int ret;
+ 
+ 	mutex_lock(&ar->conf_mutex);
++	ath10k_nss_ol_e1_host_marker(ar, "mac-chanctx-assign-entry");
+ 
+ 	ath10k_dbg(ar, ATH10K_DBG_MAC,
+ 		   "mac chanctx assign ptr %p vdev_id %i\n",
+@@ -9232,7 +9309,9 @@
+ 		return -EBUSY;
+ 	}
+ 
++	ath10k_nss_ol_e1_host_marker(ar, "mac-before-vdev_start");
+ 	ret = ath10k_vdev_start(arvif, &ctx->def);
++	ath10k_nss_ol_e1_host_marker(ar, "mac-after-vdev_start");
+ 	if (ret) {
+ 		ath10k_warn(ar, "failed to start vdev %i addr %pM on freq %d: %d\n",
+ 			    arvif->vdev_id, vif->addr,
+diff -ruN a/drivers/net/wireless/ath/ath10k/nss_ol.c b/drivers/net/wireless/ath/ath10k/nss_ol.c
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.c	2026-12-30 13:27:34.898635499 +0000
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c	2026-12-30 13:27:54.986020961 +0000
+@@ -792,9 +792,23 @@
+ 
+ /* ---- claim / begin -------------------------------------------------- */
+ 
+-/* Claim a probe-order radio_id at core_register time.  Claiming
+- * later (first operational start) would make radio_mask depend
+- * on which radio hostapd happens to start first.
++/* vap案 (stage17-hostact): pin OL handover to the 5 GHz radio
++ * 0000:01:00.0.  radio_id used to be probe-order, so a swapped
++ * phy registration order handed over 2.4 GHz (0001:01:00.0)
++ * instead (batch案).  Claim now assigns the slot by PCI
++ * address (0000 -> id 0, other -> id 1) so radio_mask=1 always
++ * selects 5 GHz, and begin() hard-refuses any non-0000 radio
++ * before pools/birth suppression, i.e. long before POST_RECV.
++ */
++static bool ath10k_nss_ol_is_5ghz(struct ath10k *ar)
++{
++	return ar->dev && !strcmp(dev_name(ar->dev), "0000:01:00.0");
++}
++
++/* Claim a radio_id at core_register time.  Claiming later
++ * (first operational start) would make radio_mask depend on
++ * which radio hostapd happens to start first; the slot itself
++ * is PCI-pinned (see above), not probe-order.
+  */
+ int ath10k_nss_ol_radio_claim(struct ath10k *ar)
+ {
+@@ -807,10 +821,15 @@
+ 		return 0;
+ 
+ 	mutex_lock(&ath10k_nss_ol_lock);
+-	for (radio_id = 0; radio_id < ARRAY_SIZE(ath10k_nss_ol_radios);
+-	     radio_id++)
+-		if (!ath10k_nss_ol_radios[radio_id])
+-			break;
++	radio_id = ath10k_nss_ol_is_5ghz(ar) ? 0 : 1;
++	if (radio_id >= ARRAY_SIZE(ath10k_nss_ol_radios) ||
++	    ath10k_nss_ol_radios[radio_id]) {
++		for (radio_id = 0;
++		     radio_id < ARRAY_SIZE(ath10k_nss_ol_radios);
++		     radio_id++)
++			if (!ath10k_nss_ol_radios[radio_id])
++				break;
++	}
+ 	if (radio_id >= ARRAY_SIZE(ath10k_nss_ol_radios)) {
+ 		mutex_unlock(&ath10k_nss_ol_lock);
+ 		ath10k_warn(ar, "nss_ol: no free radio slot, OL disabled\n");
+@@ -830,8 +849,10 @@
+ 	spin_lock_init(&radio->mgmt_lock);
+ 	ath10k_nss_ol_radios[radio_id] = radio;
+ 	mutex_unlock(&ath10k_nss_ol_lock);
+-	ath10k_info(ar, "nss_ol claimed radio_id=%u stage=%d mask=%x\n",
+-		    radio_id, radio->stage, ath10k_nss_ol_radio_mask);
++	ath10k_info(ar,
++		    "nss_ol claimed radio_id=%u stage=%d mask=%x pci=%s\n",
++		    radio_id, radio->stage, ath10k_nss_ol_radio_mask,
++		    dev_name(ar->dev));
+ 	return 0;
+ }
+ 
+@@ -885,6 +906,17 @@
+ 		return 0; /* not claimed (slot exhaustion): host radio */
+ 	if (!(ath10k_nss_ol_radio_mask & BIT(radio->radio_id)))
+ 		return 0; /* masked out: host radio, virt_if datapath */
++	if (!ath10k_nss_ol_is_5ghz(ar)) {
++		/* vap案 PCI gate: never hand over a non-5GHz radio.
++		 * Refusing here is pre-POST_RECV and fully reversible
++		 * (plain host radio); the sequence script retreats to
++		 * stock on this marker instead of crossing over.
++		 */
++		ath10k_warn(ar,
++			    "nss_ol vap: PCI gate refused handover pci=%s radio_id=%u want=0000:01:00.0, host radio\n",
++			    dev_name(ar->dev), radio->radio_id);
++		return 0;
++	}
+ 	if (ar->hw_params.id != QCA988X_HW_2_0_VERSION) {
+ 		ath10k_warn(ar, "nss_ol: draft is QCA9882-only, host radio\n");
+ 		return 0;
+@@ -909,9 +941,10 @@
+ 	radio->state = ATH10K_NSS_OL_BEGUN;
+ 	if (radio->stage >= 2)
+ 		set_bit(ATH10K_FLAG_NSS_OL_BIRTH, &ar->dev_flags);
+-	ath10k_info(ar, "nss_ol begin radio_id=%u stage=%d birth=%d\n",
++	ath10k_info(ar,
++		    "nss_ol begin radio_id=%u stage=%d birth=%d pci=%s\n",
+ 		    radio->radio_id, radio->stage,
+-		    radio->stage >= 2);
++		    radio->stage >= 2, dev_name(ar->dev));
+ 	return 0;
+ }
+ 

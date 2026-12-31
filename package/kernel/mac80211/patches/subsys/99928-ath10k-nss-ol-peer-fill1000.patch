@@ -1,0 +1,37 @@
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.c
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c
+@@ -1404,20 +1404,23 @@
+ 	memset(msg, 0, sizeof(*msg));
+ 	msg->msg.httinitmsg.radio_id = radio->radio_id;
+ 	msg->msg.httinitmsg.ringsize = ar->htt.rx_ring.size;
+-	/* NSS fill_level is a COUNT added from current
+-	 * *alloc_idx (FW-HTT 0x15c80: paddrs[alloc_idx&mask],
+-	 * alloc_idx++), not a waterline. umac: alloc 0 +1000
+-	 * (99916 value, superseded here). fill-first: host
+-	 * posted 511@[0..510], alloc=511, so add 489@[511..999]
+-	 * -> alloc_idx=1000 umac terminal, no wrap/overwrite.
+-	 * Sending 1000 would wrap [0..486], alloc=1511.
+-	 * Compute live; empty morphology still sends 1000. */
++	/* peer-fill1000 (99928): fill shot disproved the
++	 * add-from-current model -- sent 489 with host
++	 * alloc_idx=511, NSS filled from 0 and wrote back
++	 * alloc_idx=489, ignoring entry value. So fill_level
++	 * is the NSS fill count from slot 0 and the terminal
++	 * alloc_idx. Send umac-native 1000: NSS fills
++	 * [0..999], alloc_idx=1000, fw_idx_init=511 then has
++	 * 489 NSS buffers ahead ([511..999]); host 511 skb
++	 * overwritten/leaked until reboot (refill timer dead,
++	 * host RX suppressed, wedged-until-reboot deinit).
++	 * Sending 511 would leave alloc_idx==fw_idx_init
++	 * (empty-ring accounting) and slot 511 unfilled. */
+ 	{
+ 		u32 alloc_idx = ar->htt.rx_ring.alloc_idx.vaddr ?
+ 			__le32_to_cpu(*ar->htt.rx_ring.alloc_idx.vaddr) : 0;
+-		msg->msg.httinitmsg.fill_level =
+-			alloc_idx < 1000 ? 1000 - alloc_idx : 0;
+-		ath10k_info(ar, "nss_ol HTT_INIT ringsize=%u fill_level=%u host_fill=%d host_alloc_idx=%u target_alloc_idx=1000\n",
++		msg->msg.httinitmsg.fill_level = 1000;
++		ath10k_info(ar, "nss_ol HTT_INIT peer-fill1000 ringsize=%u fill_level=%u host_fill=%d host_alloc_idx=%u target_alloc_idx=1000\n",
+ 			    msg->msg.httinitmsg.ringsize,
+ 			    msg->msg.httinitmsg.fill_level,
+ 			    ar->htt.rx_ring.fill_level, alloc_idx);

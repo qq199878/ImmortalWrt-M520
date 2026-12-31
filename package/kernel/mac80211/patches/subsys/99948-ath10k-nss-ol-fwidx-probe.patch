@@ -1,0 +1,83 @@
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.c
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c
+@@ -701,6 +701,9 @@
+ 	bool valid, fwd, changed;
+ 	long data_off0;
+ 	phys_addr_t phys0;
++	/* fwidx-probe (99948): log-only dual read. */
++	u32 fwidx_alloc2, fwidx_pa_prev, fwidx_pa_at;
++	int fwidx_nz, fwidx_first, fwidx_last, fwidx_i;
+ 	/* accum-probe (99947): log-only counters. */
+ 	struct ath10k_ce *accum_ce;
+ 	struct ath10k_ce_ring *accum_ce5, *accum_ce4;
+@@ -753,6 +756,45 @@
+ 	raw = skb->data[0];
+ 	type = ath10k_nss_ol_ce_mapped(ar, raw, &valid);
+ 	fwd = valid && ath10k_nss_ol_ce_whitelisted(type, skb->len);
++
++	/* fwidx-probe (99948): alloc_idx IS the fw_idx
++	 * shadow reg (htt_tx.c rx_ring_cfg_32:
++	 * fw_idx_shadow_reg_paddr = alloc_idx.paddr,
++	 * fw_idx_init_val = *alloc_idx).  fill768
++	 * trapped in ~14s vs fill512 ~160s, D6/D7 =
++	 * fill/fill+1, alloc pinned at fill: survival
++	 * shrinks as fill grows, i.e. with ring
++	 * headroom (1024-fill), not buffer count ahead
++	 * of fw.  Census paddrs ring per forwarded
++	 * event: NSS refill depositing beyond alloc
++	 * without advancing shadow => nz/last grow
++	 * past 512 while alloc pinned; nz stays 512
++	 * => refill never deposits, fw consumption
++	 * reaching pinned alloc is the trap.  Log-only. */
++	fwidx_alloc2 = ar->htt.rx_ring.alloc_idx.vaddr ?
++		__le32_to_cpu(*ar->htt.rx_ring.alloc_idx.vaddr) :
++		0xffffffff;
++	fwidx_nz = 0;
++	fwidx_first = -1;
++	fwidx_last = -1;
++	fwidx_pa_prev = 0;
++	fwidx_pa_at = 0;
++	if (ar->htt.rx_ring.paddrs_ring_32) {
++		for (fwidx_i = 0; fwidx_i < ar->htt.rx_ring.size;
++		     fwidx_i++) {
++			if (ar->htt.rx_ring.paddrs_ring_32[fwidx_i]) {
++				fwidx_nz++;
++				if (fwidx_first < 0)
++					fwidx_first = fwidx_i;
++				fwidx_last = fwidx_i;
++			}
++		}
++		if (fwidx_alloc2 &&
++		    fwidx_alloc2 <= (u32)ar->htt.rx_ring.size)
++			fwidx_pa_prev = __le32_to_cpu(ar->htt.rx_ring.paddrs_ring_32[fwidx_alloc2 - 1]);
++		if (fwidx_alloc2 < (u32)ar->htt.rx_ring.size)
++			fwidx_pa_at = __le32_to_cpu(ar->htt.rx_ring.paddrs_ring_32[fwidx_alloc2]);
++	}
+ 
+ 	/* accum-probe (99947): long u4 trapped after
+ 	 * fwd_total=508/drop=2 (ce_total~510) on a probe
+@@ -785,7 +827,7 @@
+ 
+ 	if (atomic_inc_return(&radio->ce_diag) <= 128 || fwd || changed) {
+ 		ath10k_info(ar,
+-			    "nss_ol htt-event-relay ce_cb len=%u off=%u raw=%u type=%d valid=%d fwd=%d changed=%d skb=%p head=%p data_off=%ld tail_off=%ld end_off=%ld truesize=%u nr_frags=%u phys=%pa fwd_total=%lld drop_total=%lld accum-probe ce_total=%lld alloc_idx=%u ce5_drri=%u ce5_nent=%u ce5_sw=%u ce5_write=%u ce4_nent=%u ce4_sw=%u ce4_write=%u ce4_hw=%u mgmt_sent=%lld mgmt_compl=%lld mgmt_drop=%lld slot_busy=%d desc_id=%u peer_map=%lld peer_unmap=%lld\n",
++			    "nss_ol htt-event-relay ce_cb len=%u off=%u raw=%u type=%d valid=%d fwd=%d changed=%d skb=%p head=%p data_off=%ld tail_off=%ld end_off=%ld truesize=%u nr_frags=%u phys=%pa fwd_total=%lld drop_total=%lld accum-probe ce_total=%lld alloc_idx=%u ce5_drri=%u ce5_nent=%u ce5_sw=%u ce5_write=%u ce4_nent=%u ce4_sw=%u ce4_write=%u ce4_hw=%u mgmt_sent=%lld mgmt_compl=%lld mgmt_drop=%lld slot_busy=%d desc_id=%u peer_map=%lld peer_unmap=%lld fwidx-probe alloc2=%u fill_cnt=%d fill_level=%d sw_rd=%u ring_size=%d pa_nz=%d pa_first=%d pa_last=%d pa_prev=%08x pa_at=%08x\n",
+ 			    orig_len, off, raw, type, valid, fwd, changed,
+ 			    skb, skb->head,
+ 			    data_off0,
+@@ -808,7 +850,14 @@
+ 			    atomic64_read(&radio->mgmt_drop),
+ 			    accum_busy, accum_desc_id,
+ 			    atomic64_read(&accum_peer_map),
+-			    atomic64_read(&accum_peer_unmap));
++			    atomic64_read(&accum_peer_unmap),
++			    fwidx_alloc2,
++			    ar->htt.rx_ring.fill_cnt,
++			    ar->htt.rx_ring.fill_level,
++			    ar->htt.rx_ring.sw_rd_idx.msdu_payld,
++			    ar->htt.rx_ring.size,
++			    fwidx_nz, fwidx_first, fwidx_last,
++			    fwidx_pa_prev, fwidx_pa_at);
+ 		ath10k_info(ar,
+ 			    "nss_ol htt-event-relay ce_cb before=%*ph\n",
+ 			    dump_len, before);

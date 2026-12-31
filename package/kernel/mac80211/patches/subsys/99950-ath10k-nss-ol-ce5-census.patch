@@ -1,0 +1,117 @@
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.c
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c
+@@ -710,6 +710,11 @@
+ 	/* fwidx-probe (99948): log-only dual read. */
+ 	u32 fwidx_alloc2, fwidx_pa_prev, fwidx_pa_at;
+ 	int fwidx_nz, fwidx_first, fwidx_last, fwidx_i;
++	/* ce5census (99950): log-only CE5 dest descriptor census. */
++	u32 ce5c_drri, ce5c_fl_or, ce5c_w_addr[5];
++	u16 ce5c_w_nb[5], ce5c_w_fl[5];
++	int ce5c_addr0, ce5c_nb0, ce5c_fl_nz, ce5c_nb_max;
++	int ce5c_dup, ce5c_ctx_nz, ce5c_first0, ce5c_i;
+ 	/* accum-probe (99947): log-only counters. */
+ 	struct ath10k_ce *accum_ce;
+ 	struct ath10k_ce_ring *accum_ce5, *accum_ce4;
+@@ -831,9 +836,84 @@
+ 	     accum_i++)
+ 		accum_busy += radio->mgmt_slots[accum_i].busy;
+ 
++	/* ce5census (99950): refill r1 trapped PC=40014A9C
++	 * (NSS CE consume 0x14a00, a6=0 null write at
++	 * 0x14a9c) at ce_total=510 with ce5_drri just
++	 * wrapped to 3; fwidx/long same PC at ce~510,
++	 * drri 2/~510.  accum trapped ce129/drri133 at a
++	 * different PC, so wrap is not necessary for all
++	 * traps, but the 14A9C family tracks the CE5
++	 * 512-entry dest ring wrap / ~510 forwarded
++	 * buffers.  Quiesce left CE5 dest empty at 3/3
++	 * with all 512 descriptors holding stock residue
++	 * (addr/nbytes/flags; host posting writes only
++	 * addr+nbytes, flags never cleared); NSS reposts
++	 * replacement buffers from slot 3, so lap 2 slots
++	 * 0..3 carry NSS's own lap-1 descriptor form.
++	 * Census the descriptor ring (read-only) plus the
++	 * drri-2..drri+2 window on every event: a form
++	 * change at wrap (addr0/nb0 jump, window addr=0
++	 * or abnormal flags) convicts descriptor residue;
++	 * constant census through a ce~510 trap falsifies
++	 * it and points at NSS buffer-pool exhaustion /
++	 * handler-internal counters.  Log-only. */
++	ce5c_drri = ath10k_ce_dest_ring_read_index(ar, 5);
++	ce5c_addr0 = ce5c_nb0 = ce5c_fl_nz = ce5c_nb_max = 0;
++	ce5c_dup = ce5c_ctx_nz = 0;
++	ce5c_first0 = -1;
++	ce5c_fl_or = 0;
++	if (accum_ce5 && accum_ce5->base_addr_owner_space) {
++		struct ce_desc *ce5c_base =
++			accum_ce5->base_addr_owner_space;
++
++		for (ce5c_i = 0; ce5c_i < (int)accum_ce5->nentries;
++		     ce5c_i++) {
++			u32 ce5c_addr =
++				__le32_to_cpu(ce5c_base[ce5c_i].addr);
++			u16 ce5c_nb =
++				__le16_to_cpu(ce5c_base[ce5c_i].nbytes);
++			u16 ce5c_fl =
++				__le16_to_cpu(ce5c_base[ce5c_i].flags);
++
++			if (!ce5c_addr) {
++				ce5c_addr0++;
++				if (ce5c_first0 < 0)
++					ce5c_first0 = ce5c_i;
++			}
++			if (!ce5c_nb)
++				ce5c_nb0++;
++			if (ce5c_fl)
++				ce5c_fl_nz++;
++			ce5c_fl_or |= ce5c_fl;
++			if (ce5c_nb > ce5c_nb_max)
++				ce5c_nb_max = ce5c_nb;
++			if (ce5c_addr == (u32)phys0)
++				ce5c_dup++;
++			if (accum_ce5->per_transfer_context[ce5c_i])
++				ce5c_ctx_nz++;
++		}
++		for (ce5c_i = 0; ce5c_i < 5; ce5c_i++) {
++			u32 ce5c_slot = (ce5c_drri + ce5c_i - 2) &
++				accum_ce5->nentries_mask;
++
++			ce5c_w_addr[ce5c_i] =
++				__le32_to_cpu(ce5c_base[ce5c_slot].addr);
++			ce5c_w_nb[ce5c_i] =
++				__le16_to_cpu(ce5c_base[ce5c_slot].nbytes);
++			ce5c_w_fl[ce5c_i] =
++				__le16_to_cpu(ce5c_base[ce5c_slot].flags);
++		}
++	} else {
++		for (ce5c_i = 0; ce5c_i < 5; ce5c_i++) {
++			ce5c_w_addr[ce5c_i] = 0;
++			ce5c_w_nb[ce5c_i] = 0;
++			ce5c_w_fl[ce5c_i] = 0;
++		}
++	}
++
+ 	if (atomic_inc_return(&radio->ce_diag) <= 128 || fwd || changed) {
+ 		ath10k_info(ar,
+-			    "nss_ol htt-event-relay ce_cb len=%u off=%u raw=%u type=%d valid=%d fwd=%d changed=%d skb=%p head=%p data_off=%ld tail_off=%ld end_off=%ld truesize=%u nr_frags=%u phys=%pa fwd_total=%lld drop_total=%lld accum-probe ce_total=%lld alloc_idx=%u ce5_drri=%u ce5_nent=%u ce5_sw=%u ce5_write=%u ce4_nent=%u ce4_sw=%u ce4_write=%u ce4_hw=%u mgmt_sent=%lld mgmt_compl=%lld mgmt_drop=%lld slot_busy=%d desc_id=%u peer_map=%lld peer_unmap=%lld fwidx-probe alloc2=%u fill_cnt=%d fill_level=%d sw_rd=%u ring_size=%d pa_nz=%d pa_first=%d pa_last=%d pa_prev=%08x pa_at=%08x\n",
++			    "nss_ol htt-event-relay ce_cb len=%u off=%u raw=%u type=%d valid=%d fwd=%d changed=%d skb=%p head=%p data_off=%ld tail_off=%ld end_off=%ld truesize=%u nr_frags=%u phys=%pa fwd_total=%lld drop_total=%lld accum-probe ce_total=%lld alloc_idx=%u ce5_drri=%u ce5_nent=%u ce5_sw=%u ce5_write=%u ce4_nent=%u ce4_sw=%u ce4_write=%u ce4_hw=%u mgmt_sent=%lld mgmt_compl=%lld mgmt_drop=%lld slot_busy=%d desc_id=%u peer_map=%lld peer_unmap=%lld fwidx-probe alloc2=%u fill_cnt=%d fill_level=%d sw_rd=%u ring_size=%d pa_nz=%d pa_first=%d pa_last=%d pa_prev=%08x pa_at=%08x ce5census drri=%u addr0=%d nb0=%d fl_nz=%d fl_or=%04x nb_max=%d dup_phys=%d ctx_nz=%d first0=%d win=%08x:%u:%04x,%08x:%u:%04x,%08x:%u:%04x,%08x:%u:%04x,%08x:%u:%04x\n",
+ 			    orig_len, off, raw, type, valid, fwd, changed,
+ 			    skb, skb->head,
+ 			    data_off0,
+@@ -863,7 +943,15 @@
+ 			    ar->htt.rx_ring.sw_rd_idx.msdu_payld,
+ 			    ar->htt.rx_ring.size,
+ 			    fwidx_nz, fwidx_first, fwidx_last,
+-			    fwidx_pa_prev, fwidx_pa_at);
++			    fwidx_pa_prev, fwidx_pa_at,
++			    ce5c_drri, ce5c_addr0, ce5c_nb0,
++			    ce5c_fl_nz, ce5c_fl_or, ce5c_nb_max,
++			    ce5c_dup, ce5c_ctx_nz, ce5c_first0,
++			    ce5c_w_addr[0], ce5c_w_nb[0], ce5c_w_fl[0],
++			    ce5c_w_addr[1], ce5c_w_nb[1], ce5c_w_fl[1],
++			    ce5c_w_addr[2], ce5c_w_nb[2], ce5c_w_fl[2],
++			    ce5c_w_addr[3], ce5c_w_nb[3], ce5c_w_fl[3],
++			    ce5c_w_addr[4], ce5c_w_nb[4], ce5c_w_fl[4]);
+ 		ath10k_info(ar,
+ 			    "nss_ol htt-event-relay ce_cb before=%*ph\n",
+ 			    dump_len, before);

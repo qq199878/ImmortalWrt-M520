@@ -1,0 +1,314 @@
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.c
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c
+@@ -34,6 +34,7 @@
+ #include "txrx.h"
+ #include "mac.h"
+ #include "htc.h"
++#include "wmi-ops.h"
+ #include "nss_ol.h"
+ 
+ #include <nss_api_if.h>
+@@ -2721,9 +2722,303 @@
+ 	ret = ath10k_nss_ol_e1_soak(ar, 0, "PRE_QUIESCE");
+ 	if (ret)
+ 		goto err_unquiesce;
++
++	/* h12 (99965): natwrap history, drri full-circle land 3 at
++	 * the Q point, single variable vs peerret pr1: loop target
++	 * is drri=(3-create_delta)&511 (1 when the
++	 * measured vdev_create delta is 2, as in pr1), so
++	 * the symmetric vdev_delete self/broadcast unmap
++	 * events land drri exactly on 3; post-delete
++	 * recheck drri=3 is still required before
++	 * quiesce.  History: 512 events = full circle back to
++	 * start 3 (pop3 morphology + natwrap history).  Parity:
++	 * loop 508 = 2*253 cycles + 2 mgmt (full circle even,
++	 * mgmt must be even; pr1 was 252 cycles + 1 mgmt to 0).
++	 * H1: peer passes at 3 => 0-aligned form breaks CE copy.
++	 * H2: peer still -110/ce_cb=0 => natwrap-history fw state.
++	 * AP-running hot handover is not viable (no in-place
++	 * entry, quiesce refuses vdevs).  Here,
++	 * after htt_setup (drri=3) and PRE_QUIESCE echo,
++	 * before quiesce/vdev: OL not handed over, host
++	 * ath10k normally services CE5.  Dummy vdev0 AP
++	 * (direct WMI, no mac hook, no NSS CONFIGURE)
++	 * plus peer create/delete cycles generate real
++	 * HTT T2H peer_map/unmap events; one HTT mgmt TX
++	 * completion flips parity (peer cycles are 2
++	 * events, start drri odd).  Every event is gated
++	 * on drri advancing exactly +1 (2 s timeout,
++	 * 1200 events / 120 s caps).  Any stall, jump or
++	 * error cleans up peer/vdev and refuses
++	 * pre-POST_RECV.  Success: drri=target, peer
++	 * absent, vdev deleted, quiet recheck drri=3,
++	 * then stock
++	 * quiesce + 3/3/3/3 gate + INIT 3/3/3 (99966) +
++	 * POST_RECV (expect dst_wr=2 drri=3, as pop3). */
++	{
++		static const u8 nw_peer[ETH_ALEN] = {
++			0x02, 0x00, 0x00, 0x00, 0x00, 0x02
++		};
++		struct ath10k_ce *nw_ce = ath10k_ce_priv(ar);
++		struct ath10k_ce_ring *nw_ce5 =
++			nw_ce->ce_states[5].dest_ring;
++		u32 nw_ctrl = nw_ce->ce_states[5].ctrl_addr;
++		u32 nw_drri, nw_start, nw_target = 0;
++		unsigned int nw_delta = 0;
++		unsigned int nw_events = 0, nw_cycles = 0;
++		unsigned int nw_mgmt = 0;
++		bool nw_peer_present = false;
++		bool nw_flip_pending = false;
++		bool nw_vdev = false;
++		ktime_t nw_t0 = ktime_get();
++		int nw_ret = 0;
++
++		nw_drri = ath10k_nss_ol_e1_ce_read(
++			ar, nw_ctrl,
++			ar->hw_ce_regs->current_drri_addr) &
++			nw_ce5->nentries_mask;
++		nw_start = nw_drri;
++		ath10k_info(ar,
++			    "nss_ol natwrap start h12-natwrap-land3 drri=%u need=%u sw=%u write=%u\n",
++			    nw_start, 512,
++			    nw_ce5->sw_index, nw_ce5->write_index);
++		if (nw_ce5->nentries != 512 || nw_start != 3)
++			nw_ret = -EIO;
++		if (!nw_ret) {
++			nw_ret = ath10k_wmi_vdev_create(
++				ar, 0, WMI_VDEV_TYPE_AP,
++				WMI_VDEV_SUBTYPE_NONE, ar->mac_addr);
++			if (!nw_ret) {
++				u32 nw_new;
++
++				nw_vdev = true;
++				msleep(200);
++				nw_new = ath10k_nss_ol_e1_ce_read(
++					ar, nw_ctrl,
++					ar->hw_ce_regs->current_drri_addr) &
++					nw_ce5->nentries_mask;
++				nw_delta = (nw_new - nw_drri) & 511;
++				nw_events += nw_delta;
++				nw_drri = nw_new;
++				nw_target = (3 - nw_delta) & 511;
++				ath10k_info(ar,
++					    "nss_ol natwrap vdev_create drri=%u events=%u delta=%u target=%u\n",
++					    nw_drri, nw_events,
++					    nw_delta, nw_target);
++			}
++		}
++		while (!nw_ret &&
++		       (nw_drri != nw_target ||
++			nw_peer_present)) {
++			unsigned int nw_remain =
++				(nw_target - nw_drri) & 511;
++			u32 nw_prev = nw_drri;
++			u32 nw_expect = (nw_drri + 1) & 511;
++			unsigned long nw_deadline;
++			const char *nw_what;
++
++			if (nw_events >= 1200 ||
++			    ktime_ms_delta(ktime_get(), nw_t0) >
++				    120000) {
++				nw_ret = -ETIMEDOUT;
++				break;
++			}
++			if (!nw_peer_present) {
++				nw_what = "peer_create";
++				nw_flip_pending = (nw_mgmt < 2) &&
++						  nw_remain > 4;
++				nw_ret = ath10k_wmi_peer_create(
++					ar, 0, nw_peer,
++					WMI_PEER_TYPE_DEFAULT);
++				if (!nw_ret)
++					nw_peer_present = true;
++			} else if (nw_flip_pending) {
++				struct sk_buff *nw_skb;
++				struct ieee80211_hdr *nw_hdr;
++				__le16 *nw_reason;
++
++				nw_what = "mgmt_tx";
++				nw_flip_pending = false;
++				nw_skb = dev_alloc_skb(64);
++				if (!nw_skb) {
++					nw_ret = -ENOMEM;
++					break;
++				}
++				memset(nw_skb->cb, 0,
++				       sizeof(nw_skb->cb));
++				nw_hdr = skb_put(nw_skb,
++						 sizeof(*nw_hdr));
++				memset(nw_hdr, 0, sizeof(*nw_hdr));
++				nw_hdr->frame_control =
++					cpu_to_le16(0x00c0);
++				memcpy(nw_hdr->addr1, nw_peer,
++				       ETH_ALEN);
++				memcpy(nw_hdr->addr2, ar->mac_addr,
++				       ETH_ALEN);
++				memcpy(nw_hdr->addr3, ar->mac_addr,
++				       ETH_ALEN);
++				nw_reason = skb_put(nw_skb,
++						    sizeof(*nw_reason));
++				*nw_reason = cpu_to_le16(7);
++				/* nw3: register pending TX like
++					 * mac.c before direct mgmt_tx;
++					 * completion decs unconditionally,
++					 * else num_pending_tx goes -1 and
++					 * quiesce refuses (nw2). */
++				spin_lock_bh(&ar->htt.tx_lock);
++				nw_ret = ath10k_htt_tx_inc_pending(
++					&ar->htt);
++				spin_unlock_bh(&ar->htt.tx_lock);
++				if (nw_ret) {
++					dev_kfree_skb_any(nw_skb);
++				} else {
++					nw_ret = ath10k_htt_mgmt_tx(
++						&ar->htt, nw_skb);
++					if (nw_ret) {
++						spin_lock_bh(
++							&ar->htt.tx_lock);
++						ath10k_htt_tx_dec_pending(
++							&ar->htt);
++						spin_unlock_bh(
++							&ar->htt.tx_lock);
++						dev_kfree_skb_any(nw_skb);
++					} else {
++						nw_mgmt++;
++					}
++				}
++			} else {
++				nw_what = "peer_delete";
++				nw_ret = ath10k_wmi_peer_delete(
++					ar, 0, nw_peer);
++			}
++			if (nw_ret) {
++				ath10k_err(ar,
++					   "nss_ol natwrap %s send ret=%d drri=%u events=%u\n",
++					   nw_what, nw_ret, nw_drri,
++					   nw_events);
++				break;
++			}
++			nw_deadline = jiffies +
++				msecs_to_jiffies(2000);
++			while (1) {
++				nw_drri = ath10k_nss_ol_e1_ce_read(
++					ar, nw_ctrl,
++					ar->hw_ce_regs->current_drri_addr) &
++					nw_ce5->nentries_mask;
++				if (nw_drri == nw_expect)
++					break;
++				if (nw_drri != nw_prev) {
++					nw_ret = -EIO;
++					break;
++				}
++				if (time_after(jiffies,
++					       nw_deadline)) {
++					nw_ret = -ETIMEDOUT;
++					break;
++				}
++				msleep(1);
++			}
++			if (nw_ret) {
++				ath10k_err(ar,
++					   "nss_ol natwrap %s wait ret=%d drri=%u expect=%u events=%u\n",
++					   nw_what, nw_ret, nw_drri,
++					   nw_expect, nw_events);
++				break;
++			}
++			nw_events++;
++			if (!strcmp(nw_what, "peer_delete")) {
++				nw_peer_present = false;
++				nw_cycles++;
++			}
++			if (!(nw_events % 128))
++				ath10k_info(ar,
++					    "nss_ol natwrap progress events=%u cycles=%u mgmt=%u drri=%u elapsed_ms=%lld\n",
++					    nw_events, nw_cycles,
++					    nw_mgmt, nw_drri,
++					    (long long)ktime_ms_delta(
++						    ktime_get(),
++						    nw_t0));
++		}
++		if (!nw_ret && nw_vdev) {
++			u32 nw_prev_del = nw_drri;
++			unsigned int nw_del_delta;
++
++			ath10k_wmi_vdev_delete(ar, 0);
++			nw_vdev = false;
++			msleep(200);
++			nw_drri = ath10k_nss_ol_e1_ce_read(
++				ar, nw_ctrl,
++				ar->hw_ce_regs->current_drri_addr) &
++				nw_ce5->nentries_mask;
++			nw_del_delta =
++				(nw_drri - nw_prev_del) & 511;
++			nw_events += nw_del_delta;
++			ath10k_info(ar,
++				    "nss_ol natwrap vdev_delete drri=%u events=%u delta=%u target=%u\n",
++				    nw_drri, nw_events,
++				    nw_del_delta, nw_target);
++			if (nw_drri != 3)
++				nw_ret = -EIO;
++		}
++		if (nw_ret) {
++			if (nw_peer_present)
++				ath10k_wmi_peer_delete(ar, 0,
++						       nw_peer);
++			if (nw_vdev)
++				ath10k_wmi_vdev_delete(ar, 0);
++			msleep(200);
++			ath10k_err(ar,
++				   "nss_ol natwrap FAIL ret=%d start=%u drri=%u target=%u events=%u cycles=%u mgmt=%u elapsed_ms=%lld, refusing pre-POST_RECV\n",
++				   nw_ret, nw_start, nw_drri,
++				   nw_target,
++				   nw_events, nw_cycles, nw_mgmt,
++				   (long long)ktime_ms_delta(
++					   ktime_get(), nw_t0));
++			ret = nw_ret;
++			goto err_unquiesce;
++		}
++		ath10k_info(ar,
++			    "nss_ol natwrap done start=%u target=%u events=%u cycles=%u mgmt=%u drri=3 elapsed_ms=%lld\n",
++			    nw_start, nw_target, nw_events,
++			    nw_cycles,
++			    nw_mgmt,
++			    (long long)ktime_ms_delta(ktime_get(),
++						      nw_t0));
++	}
+ 	ret = ath10k_nss_ol_quiesce(ar, radio);
+ 	if (ret)
+ 		goto err_unquiesce;
++
++	/* natwrap gate: quiesce must land on the pop3
++	 * 3/3/3/3 ring, else refuse before INIT. */
++	{
++		struct ath10k_ce *nw_ce = ath10k_ce_priv(ar);
++		struct ath10k_ce_ring *nw_ce5 =
++			nw_ce->ce_states[5].dest_ring;
++		u32 nw_ctrl = nw_ce->ce_states[5].ctrl_addr;
++		u32 nw_drri = ath10k_nss_ol_e1_ce_read(
++			ar, nw_ctrl,
++			ar->hw_ce_regs->current_drri_addr) &
++			nw_ce5->nentries_mask;
++		u32 nw_dstwr = ath10k_nss_ol_e1_ce_read(
++			ar, nw_ctrl,
++			ar->hw_ce_regs->dst_wr_index_addr) &
++			nw_ce5->nentries_mask;
++
++		ath10k_info(ar,
++			    "nss_ol natwrap gate sw=%u write=%u dst_wr=%u drri=%u\n",
++			    nw_ce5->sw_index, nw_ce5->write_index,
++			    nw_dstwr, nw_drri);
++		if (nw_ce5->sw_index != 3 || nw_ce5->write_index != 3 ||
++		    nw_dstwr != 3 || nw_drri != 3) {
++			ath10k_err(ar,
++				   "nss_ol natwrap FAIL gate sw=%u write=%u dst_wr=%u drri=%u, refusing pre-INIT\n",
++				   nw_ce5->sw_index,
++				   nw_ce5->write_index, nw_dstwr,
++				   nw_drri);
++			ret = -EIO;
++			goto err_unquiesce;
++		}
++	}
+ 	ret = ath10k_nss_ol_e1_soak(ar, 0, "POST_QUIESCE");
+ 	if (ret)
+ 		goto err_unquiesce;

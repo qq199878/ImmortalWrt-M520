@@ -1,0 +1,231 @@
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.c
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c
+@@ -195,6 +195,23 @@
+ MODULE_PARM_DESC(nss_ol_pmap_synth,
+ 		 "pmap dump + broadcast peer_delete discriminator + pinned peer synth (default 0)");
+ 
++/* pair SEC_IND (99934): census + known-MAC control +
++ * self/broadcast group-key SEC_IND discriminator.
++ * peer_delete(self/bcast) gave no unmap in-window
++ * (map/pmap shots), pmap/pools carry no MAC.  A WMI
++ * group-key install is addressed by MAC; firmware
++ * answers HTT SEC_IND carrying peer_id (flags@1,
++ * peer_id le16@2 after HTC pull).  Bogus known MAC
++ * must yield no SEC_IND, self MAC exactly one with
++ * id in {66,50}, broadcast exactly one with the
++ * other id; only then synthesise both registrations.
++ * Anything else = no-synth, old rule. */
++static int ath10k_nss_ol_pair_synth;
++module_param_named(nss_ol_pair_synth, ath10k_nss_ol_pair_synth,
++		   int, 0444);
++MODULE_PARM_DESC(nss_ol_pair_synth,
++		 "census + known-MAC control + group-key SEC_IND pair discriminator + pinned synth (default 0)");
++
+ bool ath10k_nss_ol_birth_htt(struct ath10k *ar)
+ {
+ 	return ath10k_nss_ol_birth(ar) &&
+@@ -282,6 +299,10 @@
+ 	 * broadcast-delete discriminator window. */
+ 	atomic_t pmap_unmap_count;
+ 	int pmap_last_unmap;
++	/* pair SEC_IND (99934) accounting. */
++	atomic_t pair_sec_count;
++	int pair_last_sec_id;
++	int pair_last_sec_flags;
+ };
+ 
+ struct ath10k_nss_ol_vap {
+@@ -465,6 +486,24 @@
+ 				    bcast, "bcast");
+ }
+ 
++bool ath10k_nss_ol_pair_enabled(struct ath10k *ar)
++{
++	struct ath10k_nss_ol_radio *radio = ath10k_nss_ol_find(ar);
++
++	return ath10k_nss_ol_pair_synth && radio &&
++		radio->state == ATH10K_NSS_OL_HANDED && radio->ctx;
++}
++
++void ath10k_nss_ol_pair_sec_state(struct ath10k *ar,
++				  int *count, int *last, int *flags)
++{
++	struct ath10k_nss_ol_radio *radio = ath10k_nss_ol_find(ar);
++
++	*count = radio ? atomic_read(&radio->pair_sec_count) : -1;
++	*last = radio ? radio->pair_last_sec_id : -1;
++	*flags = radio ? radio->pair_last_sec_flags : -1;
++}
++
+ void ath10k_nss_ol_pmap_synth_register(struct ath10k *ar, u32 vdev_id,
+ 				       int self_id, int bcast_id,
+ 				       const u8 *addr)
+@@ -705,6 +744,18 @@
+ 		ath10k_info(ar, "nss_ol peer-probe unmap peer_id=%u\n",
+ 			    skb->data[2] | (skb->data[3] << 8));
+ 	}
++	if (fwd && type == HTT_T2H_MSG_TYPE_SEC_IND &&
++	    skb->len >= 4) {
++		radio->pair_last_sec_flags = skb->data[1];
++		radio->pair_last_sec_id =
++			skb->data[2] | (skb->data[3] << 8);
++		atomic_inc(&radio->pair_sec_count);
++		ath10k_info(ar,
++			    "nss_ol pair-sec-ind peer_id=%u flags=0x%02x count=%d\n",
++			    radio->pair_last_sec_id,
++			    radio->pair_last_sec_flags,
++			    atomic_read(&radio->pair_sec_count));
++	}
+ 	if (fwd && type == HTT_T2H_MSG_TYPE_PEER_MAP &&
+ 	    skb->len >= 10)
+ 		ath10k_info(ar,
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.h
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.h
+@@ -78,6 +78,9 @@
+ void ath10k_nss_ol_pmap_synth_register(struct ath10k *ar, u32 vdev_id,
+ 				       int self_id, int bcast_id,
+ 				       const u8 *addr);
++bool ath10k_nss_ol_pair_enabled(struct ath10k *ar);
++void ath10k_nss_ol_pair_sec_state(struct ath10k *ar,
++				  int *count, int *last, int *flags);
+ int ath10k_nss_ol_vap_xmit(struct ath10k_vif *arvif, struct sk_buff *skb);
+ bool ath10k_nss_ol_vif_active(struct ath10k_vif *arvif);
+ /* MGMT_SEND reroute (stage7): radio handed over + nss_ol_mgmt=1. */
+@@ -186,6 +189,20 @@
+ {
+ }
+ 
++static inline bool ath10k_nss_ol_pair_enabled(struct ath10k *ar)
++{
++	return false;
++}
++
++static inline void
++ath10k_nss_ol_pair_sec_state(struct ath10k *ar,
++			     int *count, int *last, int *flags)
++{
++	*count = -1;
++	*last = -1;
++	*flags = -1;
++}
++
+ static inline int ath10k_nss_ol_vap_xmit(struct ath10k_vif *arvif,
+ 					 struct sk_buff *skb)
+ {
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -734,6 +734,31 @@
+ 	}
+ }
+ 
++/* pair SEC_IND (99934): dummy CCMP group key (idx 3,
++ * unused by hostapd GTK 1/2) addressed by MAC via the
++ * stock send_key path; firmware SEC_IND answer pins
++ * peer_id for that MAC.  No install_key completion
++ * wait: bogus-MAC control may never complete, the
++ * SEC_IND accounting window is the criterion. */
++static int ath10k_pair_install_group_key(struct ath10k_vif *arvif,
++					 const u8 *macaddr)
++{
++	struct ieee80211_key_conf *key;
++	int ret;
++
++	key = kzalloc(sizeof(*key) + 16, GFP_KERNEL);
++	if (!key)
++		return -ENOMEM;
++	key->cipher = WLAN_CIPHER_SUITE_CCMP;
++	key->keyidx = 3;
++	key->keylen = 16;
++	memset(key->key, 0xa5, 16);
++	ret = ath10k_send_key(arvif, key, SET_KEY, macaddr,
++			      WMI_KEY_GROUP);
++	kfree(key);
++	return ret;
++}
++
+ static int ath10k_peer_create(struct ath10k *ar,
+ 			      struct ieee80211_vif *vif,
+ 			      struct ieee80211_sta *sta,
+@@ -811,6 +836,82 @@
+ 		}
+ 	}
+ 
++	/* pair SEC_IND (99934): census + known-MAC control
++	 * + self/broadcast group-key SEC_IND main judge.
++	 * Synth only if bogus delta=0, self delta=1 id in
++	 * {66,50}, broadcast delta=1 id=other.  Else
++	 * no-synth and the stock wait times out as before. */
++	if (vif && !sta && vdev_id == 0 &&
++	    ath10k_nss_ol_pair_enabled(ar)) {
++		static const u8 bcast[ETH_ALEN] = { 0xff, 0xff, 0xff,
++						    0xff, 0xff, 0xff };
++		static const u8 bogus[ETH_ALEN] = { 0x02, 0x11, 0x22,
++						    0x33, 0x44, 0x55 };
++		struct ath10k_vif *arvif = (void *)vif->drv_priv;
++		bool already, pinned;
++		int c0, c1, id0, fl0, bogus_delta, bogus_id;
++		int self_delta, self_id, self_flags;
++		int bcast_delta, bcast_id, other_id;
++		int r_bogus, r_self, r_bcast;
++
++		spin_lock_bh(&ar->data_lock);
++		already = !!ath10k_peer_find(ar, vdev_id, addr);
++		spin_unlock_bh(&ar->data_lock);
++		ath10k_info(ar,
++			    "nss_ol pair-probe begin vdev=%u addr=%pM already_mapped=%d\n",
++			    vdev_id, addr, already);
++		if (!already) {
++			ath10k_nss_ol_pmap_dump(ar, addr, "pair-census");
++			ath10k_nss_ol_pair_sec_state(ar, &c0, &id0, &fl0);
++			r_bogus = ath10k_pair_install_group_key(arvif,
++								bogus);
++			msleep(800);
++			ath10k_nss_ol_pair_sec_state(ar, &c1, &bogus_id,
++						     &fl0);
++			bogus_delta = c1 - c0;
++			ath10k_info(ar,
++				    "nss_ol pair-probe control-bogus mac=%pM install_ret=%d sec_delta=%d sec_id=%d\n",
++				    bogus, r_bogus, bogus_delta, bogus_id);
++			c0 = c1;
++			r_self = ath10k_pair_install_group_key(arvif,
++							       addr);
++			msleep(800);
++			ath10k_nss_ol_pair_sec_state(ar, &c1, &self_id,
++						     &self_flags);
++			self_delta = c1 - c0;
++			ath10k_info(ar,
++				    "nss_ol pair-probe self-group-key mac=%pM install_ret=%d sec_delta=%d sec_id=%d sec_flags=0x%02x\n",
++				    addr, r_self, self_delta, self_id,
++				    self_flags);
++			c0 = c1;
++			r_bcast = ath10k_pair_install_group_key(arvif,
++								bcast);
++			msleep(800);
++			ath10k_nss_ol_pair_sec_state(ar, &c1, &bcast_id,
++						     &fl0);
++			bcast_delta = c1 - c0;
++			ath10k_info(ar,
++				    "nss_ol pair-probe bcast-group-key mac=%pM install_ret=%d sec_delta=%d sec_id=%d\n",
++				    bcast, r_bcast, bcast_delta, bcast_id);
++			other_id = (self_id == 50) ? 66 : 50;
++			pinned = bogus_delta == 0 && self_delta == 1 &&
++				(self_id == 50 || self_id == 66) &&
++				bcast_delta == 1 && bcast_id == other_id;
++			ath10k_nss_ol_pmap_dump(ar, addr, "pair-post");
++			ath10k_info(ar,
++				    "nss_ol pair-probe verdict pinned=%d self_id=%d bcast_id=%d bogus_delta=%d self_delta=%d bcast_delta=%d %s\n",
++				    pinned, self_id, bcast_id,
++				    bogus_delta, self_delta, bcast_delta,
++				    pinned ? "synth" : "no-synth");
++			if (pinned)
++				ath10k_nss_ol_pmap_synth_register(ar,
++								  vdev_id,
++								  self_id,
++								  bcast_id,
++								  addr);
++		}
++	}
++
+ 	ret = ath10k_wait_for_peer_created(ar, vdev_id, addr);
+ 	if (ret) {
+ 		ath10k_warn(ar, "failed to wait for created wmi peer %pM on vdev %i: %i\n",

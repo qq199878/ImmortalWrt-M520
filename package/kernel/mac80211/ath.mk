@@ -12,6 +12,7 @@ PKG_CONFIG_DEPENDS += \
 	CONFIG_ATH9K_TX99 \
 	CONFIG_ATH10K_LEDS \
 	CONFIG_ATH10K_THERMAL \
+	CONFIG_ATH10K_NSS_OL \
 	CONFIG_ATH11K_THERMAL \
 	CONFIG_ATH12K_THERMAL \
 	CONFIG_ATH_USER_REGD
@@ -59,6 +60,7 @@ config-$(CONFIG_ATH9K_TX99) += ATH9K_TX99
 config-$(CONFIG_ATH9K_UBNTHSR) += ATH9K_UBNTHSR
 config-$(CONFIG_ATH10K_LEDS) += ATH10K_LEDS
 config-$(CONFIG_ATH10K_THERMAL) += ATH10K_THERMAL
+config-$(CONFIG_ATH10K_NSS_OL) += ATH10K_NSS_OL
 config-$(CONFIG_ATH11K_THERMAL) += ATH11K_THERMAL
 config-$(CONFIG_ATH12K_THERMAL) += ATH12K_THERMAL
 
@@ -304,6 +306,11 @@ define KernelPackage/ath10k/config
                bool "Enable thermal sensors and throttling support"
                default y
                depends on PACKAGE_kmod-ath10k || PACKAGE_kmod-ath10k-sdio || PACKAGE_kmod-ath10k-smallbuffers
+
+       config ATH10K_NSS_OL
+               bool "Enable ath10k NSS OL offload glue (EXPERIMENTAL)"
+               default n
+               depends on PACKAGE_kmod-ath10k && PACKAGE_MAC80211_NSS_SUPPORT
 
 endef
 

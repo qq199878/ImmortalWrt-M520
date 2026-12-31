@@ -1,0 +1,8 @@
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -6671,4 +6671,4 @@
+ 	mutex_lock(&ar->conf_mutex);
+-	ath10k_nss_ol_e1_host_marker(ar, "mac-bss_info_changed-entry");
++	/* long 99946: bss host-marker spam removed */
+ 	/* tx (99937 long): bss-info rate-limited (spam). */
+ 	if (ath10k_nss_ol_quiesced(ar)) {

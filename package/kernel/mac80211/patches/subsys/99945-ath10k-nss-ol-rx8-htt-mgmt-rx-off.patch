@@ -1,0 +1,47 @@
+--- a/drivers/net/wireless/ath/ath10k/htt_tx.c
++++ b/drivers/net/wireless/ath/ath10k/htt_tx.c
+@@ -848,6 +848,34 @@ static int ath10k_htt_send_rx_ring_cfg_32(struct ath10k_htt *htt)
+ 	cmd->hdr.msg_type = HTT_H2T_MSG_TYPE_RX_RING_CFG;
+ 	cmd->rx_setup_32.hdr.num_rings = 1;
+ 
++	/* rx8 (99945): single variable vs rx6 run.
++	 * Static check: essential mgmt has no off
++	 * switch (fw guaranteed to report via WMI,
++	 * wmi.c ath10k_wmi_event_mgmt_rx); FIF_PROBE_REQ
++	 * in ath10k_configure_filter only stores
++	 * filter_flags + monitor_recalc, never reaches
++	 * fw; pdev rx_filter is UNSUPPORTED in the
++	 * 10.2.4 map (only 10.4 has
++	 * WMI_10_4_PDEV_PARAM_RX_FILTER); 10.2.4 vdev
++	 * params have no mgmt-rx/probe filter;
++	 * WMI_SCAN_FILTER_PROBE_REQ is ROC-scan only.
++	 * The one host lever over fw/NSS-internal RX
++	 * is HTT_RX_RING_FLAGS_MGMT_RX (htt.h bit13)
++	 * in this rx_ring_cfg: clearing it tells fw
++	 * not to place mgmt frames in the HTT RX ring
++	 * whose CE5 ownership NSS holds.  WMI
++	 * essential reporting stays (99943 still drops
++	 * probe req delivery).  Gate to 5GHz PCI
++	 * 0000:01:00.0 only; 2.4GHz flags untouched.
++	 * Survive soak => HTT-ring mgmt RX into NSS
++	 * convicted; still same-PC trap => fw/WMI
++	 * internal RX convicted, wave-1 OL RX
++	 * fw-side incompatibility, close the line. */
++	if (ar->dev && !strcmp(dev_name(ar->dev), "0000:01:00.0"))
++		ath10k_info(ar,
++			    "nss_ol rx8-htt-mgmt-rx-off pci=%s\n",
++			    dev_name(ar->dev));
++
+ 	/* FIXME: do we need all of this? */
+ 	flags = 0;
+ 	flags |= HTT_RX_RING_FLAGS_MAC80211_HDR;
+@@ -861,7 +883,8 @@ static int ath10k_htt_send_rx_ring_cfg_32(struct ath10k_htt *htt)
+ 	flags |= HTT_RX_RING_FLAGS_UNICAST_RX;
+ 	flags |= HTT_RX_RING_FLAGS_MULTICAST_RX;
+ 	flags |= HTT_RX_RING_FLAGS_CTRL_RX;
+-	flags |= HTT_RX_RING_FLAGS_MGMT_RX;
++	if (!ar->dev || strcmp(dev_name(ar->dev), "0000:01:00.0"))
++		flags |= HTT_RX_RING_FLAGS_MGMT_RX;
+ 	flags |= HTT_RX_RING_FLAGS_NULL_RX;
+ 	flags |= HTT_RX_RING_FLAGS_PHY_DATA_RX;
+ 

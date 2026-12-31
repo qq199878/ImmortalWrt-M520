@@ -1,0 +1,44 @@
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.c
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c
+@@ -1934,23 +1934,27 @@
+ 	memset(msg, 0, sizeof(*msg));
+ 	msg->msg.httinitmsg.radio_id = radio->radio_id;
+ 	msg->msg.httinitmsg.ringsize = ar->htt.rx_ring.size;
+-	/* peer-fill1000 (99928): fill shot disproved the
+-	 * add-from-current model -- sent 489 with host
+-	 * alloc_idx=511, NSS filled from 0 and wrote back
+-	 * alloc_idx=489, ignoring entry value. So fill_level
+-	 * is the NSS fill count from slot 0 and the terminal
+-	 * alloc_idx. Send umac-native 1000: NSS fills
+-	 * [0..999], alloc_idx=1000, fw_idx_init=511 then has
+-	 * 489 NSS buffers ahead ([511..999]); host 511 skb
+-	 * overwritten/leaked until reboot (refill timer dead,
+-	 * host RX suppressed, wedged-until-reboot deinit).
+-	 * Sending 511 would leave alloc_idx==fw_idx_init
+-	 * (empty-ring accounting) and slot 511 unfilled. */
++	/* fill512 (99939): single variable vs mgmt1 run
++	 * (beacon composition, mgmt=1).  mgmt1/tx trapped
++	 * NSS PC=40017930 at first probe-resp with
++	 * D6/D7=1000/1001, alloc_idx pinned at fill1000
++	 * terminal.  fill_level is NSS fill count from
++	 * slot 0 and terminal alloc_idx (fill shot: sent
++	 * 489, alloc_idx=489, entry 511 ignored).  Host
++	 * stock-filled 511, fw_idx_init=511.  511 would
++	 * leave alloc_idx==fw_idx_init (empty-ring
++	 * accounting, slot 511 unfilled).  512: NSS fills
++	 * [0..511], alloc_idx=512, exactly slot 511 ahead
++	 * of fw (non-empty), initial alloc 512/513 far
++	 * from 1000/1001 boundary; host 511 skb
++	 * overwritten/leaked until reboot as before.
++	 * NSS refill advances alloc (beacon: 1000->471).
++	 * All else identical to mgmt1. */
+ 	{
+ 		u32 alloc_idx = ar->htt.rx_ring.alloc_idx.vaddr ?
+ 			__le32_to_cpu(*ar->htt.rx_ring.alloc_idx.vaddr) : 0;
+-		msg->msg.httinitmsg.fill_level = 1000;
+-		ath10k_info(ar, "nss_ol HTT_INIT peer-fill1000 ringsize=%u fill_level=%u host_fill=%d host_alloc_idx=%u target_alloc_idx=1000\n",
++		msg->msg.httinitmsg.fill_level = 512;
++		ath10k_info(ar, "nss_ol HTT_INIT fill512 ringsize=%u fill_level=%u host_fill=%d host_alloc_idx=%u target_alloc_idx=512\n",
+ 			    msg->msg.httinitmsg.ringsize,
+ 			    msg->msg.httinitmsg.fill_level,
+ 			    ar->htt.rx_ring.fill_level, alloc_idx);

@@ -1,0 +1,22 @@
+--- a/drivers/net/wireless/ath/ath10k/core.c
++++ b/drivers/net/wireless/ath/ath10k/core.c
+@@ -3372,7 +3372,18 @@
+ 	ath10k_nss_ol_e1_host_marker(ar, "core_start-before-leds_start");
+-	status = ath10k_leds_start(ar);
++	if (ath10k_nss_ol_handed_over(ar)) {
++		/* leds案 (stage17-hostact): single variable vs B --
++		 * B already skips pktlog_disable; additionally skip
++		 * leds_start (2x WMI gpio, led_pin=1 on QCA988X)
++		 * when handed over to NSS OL. */
++		ath10k_info(ar,
++			    "nss_ol leds leds_start skipped handed_over led_pin=%d\n",
++			    ar->hw_params.led_pin);
++		status = 0;
++	} else {
++		status = ath10k_leds_start(ar);
++	}
+ 	if (status)
+ 		goto err_hif_stop;
+ 
+ 	ath10k_nss_ol_e1_host_marker(ar, "core_start-return");
+ 	return 0;

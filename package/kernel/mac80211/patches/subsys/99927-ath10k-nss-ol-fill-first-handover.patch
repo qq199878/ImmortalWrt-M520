@@ -1,0 +1,154 @@
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.c
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c
+@@ -1137,7 +1137,7 @@
+ 	ath10k_warn(ar, "nss_ol un-quiesced, host rings restored\n");
+ }
+ 
+-static int __maybe_unused ath10k_nss_ol_quiesce(struct ath10k *ar,
++static int ath10k_nss_ol_quiesce(struct ath10k *ar,
+ 				 struct ath10k_nss_ol_radio *radio)
+ {
+ 	struct ath10k_ce *ce = ath10k_ce_priv(ar);
+@@ -1183,21 +1183,32 @@
+ 	ath10k_ce_disable_interrupt(ar, 5);
+ 	napi_synchronize(&ar->napi);
+ 
+-	/* 3. Kill the refill retry timer and confirm birth
+-	 *    suppression held (a timer callback that slipped in
+-	 *    before the gate would have filled the RX ring).
+-	 */
++	/* 3. Kill refill retry timer; confirm known ring state.
++	 * fill-first: empty HTT RX ring + WMI wake asserts fw
++	 * (probe2), stock-filled 511 survived (birth). Accept
++	 * exactly empty (suppress=1) or stock-filled
++	 * fill_cnt=alloc_idx=fill_level=511 (suppress=0,
++	 * fw_idx_init_val=511 at rx_ring_cfg). Else refuse. */
+ 	timer_delete_sync(&ar->htt.rx_ring.refill_retry_timer);
+-	if (ar->htt.rx_ring.fill_cnt ||
+-	    (ar->htt.rx_ring.alloc_idx.vaddr &&
+-	     *ar->htt.rx_ring.alloc_idx.vaddr)) {
+-		ath10k_err(ar, "nss_ol RX ring not empty at Q (fill %d alloc_idx %u), refusing\n",
+-			   ar->htt.rx_ring.fill_cnt,
+-			   ar->htt.rx_ring.alloc_idx.vaddr ?
+-			   *ar->htt.rx_ring.alloc_idx.vaddr : 0);
+-		return -EIO;
++	{
++		u32 alloc_idx = ar->htt.rx_ring.alloc_idx.vaddr ?
++			__le32_to_cpu(*ar->htt.rx_ring.alloc_idx.vaddr) : 0;
++		bool empty = !ar->htt.rx_ring.fill_cnt && !alloc_idx;
++		bool filled = ar->htt.rx_ring.fill_cnt ==
++				ar->htt.rx_ring.fill_level &&
++			      alloc_idx == (u32)ar->htt.rx_ring.fill_level;
++		if (!empty && !filled) {
++			ath10k_err(ar, "nss_ol RX ring unexpected at Q (fill %d alloc_idx %u fill_level %d), refusing\n",
++				   ar->htt.rx_ring.fill_cnt, alloc_idx,
++				   ar->htt.rx_ring.fill_level);
++			return -EIO;
++		}
++		ath10k_info(ar, "nss_ol fill-first Q ring state %s fill_cnt=%d alloc_idx=%u\n",
++			    filled ? "stock-filled" : "empty",
++			    ar->htt.rx_ring.fill_cnt, alloc_idx);
+ 	}
+ 
++
+ 	/* 4. Drain CE4: HTT H2T setup messages (ver_req, bank cfg,
+ 	 *    rx_ring_cfg, aggr cfg) travelled on CE4 src.  Poll
+ 	 *    completions directly (the primitive is ungated; only
+@@ -1239,9 +1250,12 @@
+ 		return -EIO;
+ 
+ 	ath10k_info(ar,
+-		    "nss_ol quiesced: CE4 src %u/%u CE5 dest %u/%u alloc_idx 0\n",
++		    "nss_ol quiesced: CE4 src %u/%u CE5 dest %u/%u alloc_idx %u fill_cnt %d\n",
+ 		    ce4->sw_index, ce4->write_index,
+-		    ce5->sw_index, ce5->write_index);
++		    ce5->sw_index, ce5->write_index,
++		    ar->htt.rx_ring.alloc_idx.vaddr ?
++		    __le32_to_cpu(*ar->htt.rx_ring.alloc_idx.vaddr) : 0,
++		    ar->htt.rx_ring.fill_cnt);
+ 	/* E1: full CE4/CE5 register baseline at the quiesce
+ 	 * snapshot moment (read-only, E0-proven offsets). */
+ 	ath10k_nss_ol_e1_baseline(ar);
+@@ -1289,30 +1303,35 @@
+ 	if (!msg)
+ 		return -ENOMEM;
+ 
+-	/* birth-split (stage18-vdev): probe2 ignited at the
+-	 * PRE_QUIESCE echo with HTT RX ring empty (alloc_idx=0,
+-	 * fill_cnt=0) and CE5 dest fully posted (511, stock
+-	 * ath10k_pci.ko never had the birth cap -- see param
+-	 * comment above).  That shot already is the
+-	 * "CE5 restored + HTT empty" cell.  The missing cell is
+-	 * HTT RX stock-filled (nss_ol_birth_htt_suppress=0) with
+-	 * everything else identical, same PRE_QUIESCE echo
+-	 * (soak 2 s + barrier): survive => empty HTT ring buries
+-	 * the mine; crash => common factor (bank_cfg / ring
+-	 * 1024 / pools / echo position), birth family cleared.
+-	 * Either way abort BEFORE quiesce (quiesce precondition
+-	 * refuses a non-empty RX ring anyway; INIT never sent,
+-	 * nothing to reset): core_start error path chip-resets
+-	 * and deinit_post clears birth, sequence retreats to
+-	 * stock without reboot if no crash. */
++	/* fill-first handover: birth convicted empty HTT ring;
++	 * keep suppress=0 stock fill 511, run full path.
++	 * PRE_QUIESCE echo -> quiesce(filled precondition) ->
++	 * POST_QUIESCE echo -> register -> PRE_INIT echo ->
++	 * six steps each echo-probed (99924). PCI gate 99923
++	 * already pinned 0000:01:00.0 in begin, before
++	 * POST_RECV. Pre-POST_RECV probe fail retreats. */
+ 	ret = ath10k_nss_ol_e1_soak(ar, 0, "PRE_QUIESCE");
+ 	if (ret)
+ 		goto err_unquiesce;
+-	ath10k_info(ar,
+-		    "nss_ol birth-split PRE_QUIESCE probe survived birth_htt_suppress=%d, aborting before quiesce\n",
+-		    ath10k_nss_ol_birth_htt_suppress);
+-	ret = -EAGAIN;
+-	goto err_unquiesce;
++	ret = ath10k_nss_ol_quiesce(ar, radio);
++	if (ret)
++		goto err_unquiesce;
++	ret = ath10k_nss_ol_e1_soak(ar, 0, "POST_QUIESCE");
++	if (ret)
++		goto err_unquiesce;
++	radio->ctx = nss_register_wifi_if(radio->radio_ifnum,
++					  ath10k_nss_ol_ce_cb,
++					  ath10k_nss_ol_ext_cb,
++					  ath10k_nss_ol_event_cb,
++					  (struct net_device *)radio, 0);
++	if (!radio->ctx) {
++		ret = -EIO;
++		goto err_unquiesce;
++	}
++	ret = ath10k_nss_ol_e1_soak(ar, 0, "PRE_INIT");
++	if (ret)
++		goto err_unregister;
++	ath10k_info(ar, "nss_ol fill-first pre-INIT probes survived, crossing to INIT/POST_RECV\n");
+ 
+ 	ce_priv = ath10k_ce_priv(ar);
+ 	memset(msg, 0, sizeof(*msg));
+@@ -1404,7 +1423,24 @@
+ 	memset(msg, 0, sizeof(*msg));
+ 	msg->msg.httinitmsg.radio_id = radio->radio_id;
+ 	msg->msg.httinitmsg.ringsize = ar->htt.rx_ring.size;
+-	msg->msg.httinitmsg.fill_level = ar->htt.rx_ring.fill_level;
++	/* NSS fill_level is a COUNT added from current
++	 * *alloc_idx (FW-HTT 0x15c80: paddrs[alloc_idx&mask],
++	 * alloc_idx++), not a waterline. umac: alloc 0 +1000
++	 * (99916 value, superseded here). fill-first: host
++	 * posted 511@[0..510], alloc=511, so add 489@[511..999]
++	 * -> alloc_idx=1000 umac terminal, no wrap/overwrite.
++	 * Sending 1000 would wrap [0..486], alloc=1511.
++	 * Compute live; empty morphology still sends 1000. */
++	{
++		u32 alloc_idx = ar->htt.rx_ring.alloc_idx.vaddr ?
++			__le32_to_cpu(*ar->htt.rx_ring.alloc_idx.vaddr) : 0;
++		msg->msg.httinitmsg.fill_level =
++			alloc_idx < 1000 ? 1000 - alloc_idx : 0;
++		ath10k_info(ar, "nss_ol HTT_INIT ringsize=%u fill_level=%u host_fill=%d host_alloc_idx=%u target_alloc_idx=1000\n",
++			    msg->msg.httinitmsg.ringsize,
++			    msg->msg.httinitmsg.fill_level,
++			    ar->htt.rx_ring.fill_level, alloc_idx);
++	}
+ 	/* field names are right, header comments are swapped */
+ 	msg->msg.httinitmsg.paddrs_ringptr =
+ 		(u32)(uintptr_t)ar->htt.rx_ring.paddrs_ring_32;

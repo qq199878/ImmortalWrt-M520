@@ -1,0 +1,292 @@
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.c
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c
+@@ -170,5 +170,24 @@ MODULE_PARM_DESC(nss_ol_birth_htt_suppress,
+ 		 "1=birth suppresses HTT RX refill (default), 0=stock HTT RX fill (birth-split diagnostic)");
+ 
++/* pmap peer synth (99933): static audit says pmap/q_state
++ * (4916B, 530 peers x 8 TIDs, htt_q_state count/map/seq)
++ * carries NO MAC, so peer_id<->MAC cannot be read from
++ * pmap alone.  The NSS peer-object pool (peer_pool,
++ * 175000B/67) may.  This shot dumps pmap nonzero slots
++ * and scans pmap/peer_pool/rra_pool for the self and
++ * broadcast MACs, then discriminates by WMI
++ * peer_delete(ff:ff:ff:ff:ff:ff) before the self-peer
++ * wait: a PEER_UNMAP in that window pins the broadcast
++ * id (the other of the constant {66,50} is self), the
++ * broadcast peer is re-created, and only then are both
++ * ids synthesised via ath10k_peer_map_event.  No unmap
++ * in the window = no synthesis (unpinned, old rule). */
++static int ath10k_nss_ol_pmap_synth;
++module_param_named(nss_ol_pmap_synth, ath10k_nss_ol_pmap_synth,
++		   int, 0444);
++MODULE_PARM_DESC(nss_ol_pmap_synth,
++		 "pmap dump + broadcast peer_delete discriminator + pinned peer synth (default 0)");
++
+ bool ath10k_nss_ol_birth_htt(struct ath10k *ar)
+ {
+ 	return ath10k_nss_ol_birth(ar) &&
+@@ -259,6 +273,10 @@ struct ath10k_nss_ol_radio {
+ 	bool cfg_failed;
+ 	u32 cfg_count;
+ 	u32 up_count;
++	/* pmap-synth (99933): PEER_UNMAP accounting for the
++	 * broadcast-delete discriminator window. */
++	atomic_t pmap_unmap_count;
++	int pmap_last_unmap;
+ };
+ 
+ struct ath10k_nss_ol_vap {
+@@ -345,6 +363,126 @@ ath10k_nss_ol_find_ifnum(u32 ifnum)
+ 	return radio;
+ }
+ 
++bool ath10k_nss_ol_pmap_enabled(struct ath10k *ar)
++{
++	struct ath10k_nss_ol_radio *radio = ath10k_nss_ol_find(ar);
++
++	return ath10k_nss_ol_pmap_synth && radio &&
++		radio->state == ATH10K_NSS_OL_HANDED && radio->ctx;
++}
++
++void ath10k_nss_ol_pmap_unmap_state(struct ath10k *ar,
++				    int *count, int *last)
++{
++	struct ath10k_nss_ol_radio *radio = ath10k_nss_ol_find(ar);
++
++	*count = radio ? atomic_read(&radio->pmap_unmap_count) : -1;
++	*last = radio ? radio->pmap_last_unmap : -1;
++}
++
++static void ath10k_nss_ol_pmap_scan_mac(struct ath10k *ar,
++					const char *tag,
++					const char *pool,
++					const u8 *base, size_t len,
++					const u8 *mac, const char *who)
++{
++	size_t i;
++	int hits = 0;
++
++	if (!base)
++		return;
++	for (i = 0; i + ETH_ALEN <= len; i++) {
++		size_t ctx_off;
++		size_t ctx_len;
++
++		if (memcmp(base + i, mac, ETH_ALEN))
++			continue;
++		hits++;
++		if (hits > 8)
++			continue;
++		ctx_off = i >= 16 ? i - 16 : 0;
++		ctx_len = min_t(size_t, 48, len - ctx_off);
++		ath10k_info(ar,
++			    "nss_ol pmap-dump %s %s %s hit off=%zu ctx_off=%zu ctx=%*ph\n",
++			    tag, pool, who, i, ctx_off,
++			    (int)ctx_len, base + ctx_off);
++	}
++	ath10k_info(ar, "nss_ol pmap-dump %s %s %s hits=%d len=%zu\n",
++		    tag, pool, who, hits, len);
++}
++
++void ath10k_nss_ol_pmap_dump(struct ath10k *ar, const u8 *addr,
++			     const char *tag)
++{
++	static const u8 bcast[ETH_ALEN] = { 0xff, 0xff, 0xff,
++					    0xff, 0xff, 0xff };
++	struct ath10k_nss_ol_radio *radio = ath10k_nss_ol_find(ar);
++	const u8 *pmap;
++	int i, nz = 0, shown = 0;
++
++	if (!radio)
++		return;
++	pmap = radio->pmap_vaddr;
++	if (pmap) {
++		for (i = 0; i < ATH10K_NSS_OL_PMAP_SIZE; i++) {
++			if (!pmap[i])
++				continue;
++			nz++;
++			if (shown < 96) {
++				ath10k_info(ar,
++					    "nss_ol pmap-dump %s pmap nz off=%d val=%02x\n",
++					    tag, i, pmap[i]);
++				shown++;
++			}
++		}
++	}
++	ath10k_info(ar,
++		    "nss_ol pmap-dump %s pmap nz_total=%d nz_shown=%d self=%pM\n",
++		    tag, nz, shown, addr);
++	ath10k_nss_ol_pmap_scan_mac(ar, tag, "pmap", pmap,
++				    ATH10K_NSS_OL_PMAP_SIZE,
++				    addr, "self");
++	ath10k_nss_ol_pmap_scan_mac(ar, tag, "pmap", pmap,
++				    ATH10K_NSS_OL_PMAP_SIZE,
++				    bcast, "bcast");
++	ath10k_nss_ol_pmap_scan_mac(ar, tag, "peer_pool",
++				    radio->peer_pool_vaddr,
++				    ATH10K_NSS_OL_PEER_POOL_LEN,
++				    addr, "self");
++	ath10k_nss_ol_pmap_scan_mac(ar, tag, "peer_pool",
++				    radio->peer_pool_vaddr,
++				    ATH10K_NSS_OL_PEER_POOL_LEN,
++				    bcast, "bcast");
++	ath10k_nss_ol_pmap_scan_mac(ar, tag, "rra_pool",
++				    radio->rra_pool_vaddr,
++				    ATH10K_NSS_OL_RRA_POOL_LEN,
++				    addr, "self");
++	ath10k_nss_ol_pmap_scan_mac(ar, tag, "rra_pool",
++				    radio->rra_pool_vaddr,
++				    ATH10K_NSS_OL_RRA_POOL_LEN,
++				    bcast, "bcast");
++}
++
++void ath10k_nss_ol_pmap_synth_register(struct ath10k *ar, u32 vdev_id,
++				       int self_id, int bcast_id,
++				       const u8 *addr)
++{
++	static const u8 bcast[ETH_ALEN] = { 0xff, 0xff, 0xff,
++					    0xff, 0xff, 0xff };
++	struct htt_peer_map_event ev = {};
++
++	ev.vdev_id = vdev_id;
++	ev.peer_id = self_id;
++	ether_addr_copy(ev.addr, addr);
++	ath10k_peer_map_event(&ar->htt, &ev);
++	ev.peer_id = bcast_id;
++	ether_addr_copy(ev.addr, bcast);
++	ath10k_peer_map_event(&ar->htt, &ev);
++	ath10k_info(ar,
++		    "nss_ol pmap-synth registered vdev=%u self_id=%d self=%pM bcast_id=%d\n",
++		    vdev_id, self_id, addr, bcast_id);
++}
++
+ bool ath10k_nss_ol_mgmt_enabled(struct ath10k *ar)
+ {
+ 	struct ath10k_nss_ol_radio *radio;
+@@ -551,8 +683,12 @@ static void ath10k_nss_ol_ce_cb(struct net_device *netdev,
+ 	 * peer_id le16@2 mac@4; unmap peer_id le16@2. */
+ 	if (fwd && type == HTT_T2H_MSG_TYPE_PEER_UNMAP &&
+-	    skb->len >= 4)
++	    skb->len >= 4) {
++		radio->pmap_last_unmap =
++			skb->data[2] | (skb->data[3] << 8);
++		atomic_inc(&radio->pmap_unmap_count);
+ 		ath10k_info(ar, "nss_ol peer-probe unmap peer_id=%u\n",
+ 			    skb->data[2] | (skb->data[3] << 8));
++	}
+ 	if (fwd && type == HTT_T2H_MSG_TYPE_PEER_MAP &&
+ 	    skb->len >= 10)
+ 		ath10k_info(ar,
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.h
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.h
+@@ -58,6 +58,16 @@ int ath10k_nss_ol_vap_create(struct ath10k *ar, struct ath10k_vif *arvif,
+ int ath10k_nss_ol_vap_early(struct ath10k *ar, struct ath10k_vif *arvif,
+ 			    struct ieee80211_vif *vif, int phase);
+ void ath10k_nss_ol_vap_delete(struct ath10k *ar, struct ath10k_vif *arvif);
++/* pmap-synth (99933): dump + discriminator accounting +
++ * pinned registration; see nss_ol.c. */
++bool ath10k_nss_ol_pmap_enabled(struct ath10k *ar);
++void ath10k_nss_ol_pmap_dump(struct ath10k *ar, const u8 *addr,
++			     const char *tag);
++void ath10k_nss_ol_pmap_unmap_state(struct ath10k *ar,
++				    int *count, int *last);
++void ath10k_nss_ol_pmap_synth_register(struct ath10k *ar, u32 vdev_id,
++				       int self_id, int bcast_id,
++				       const u8 *addr);
+ int ath10k_nss_ol_vap_xmit(struct ath10k_vif *arvif, struct sk_buff *skb);
+ bool ath10k_nss_ol_vif_active(struct ath10k_vif *arvif);
+ /* MGMT_SEND reroute (stage7): radio handed over + nss_ol_mgmt=1. */
+@@ -109,5 +116,30 @@ static inline void ath10k_nss_ol_vap_delete(struct ath10k *ar,
+ {
+ }
++static inline bool ath10k_nss_ol_pmap_enabled(struct ath10k *ar)
++{
++	return false;
++}
++
++static inline void ath10k_nss_ol_pmap_dump(struct ath10k *ar,
++					   const u8 *addr,
++					   const char *tag)
++{
++}
++
++static inline void ath10k_nss_ol_pmap_unmap_state(struct ath10k *ar,
++						  int *count, int *last)
++{
++	*count = -1;
++	*last = -1;
++}
++
++static inline void
++ath10k_nss_ol_pmap_synth_register(struct ath10k *ar, u32 vdev_id,
++				 int self_id, int bcast_id,
++				 const u8 *addr)
++{
++}
++
+ static inline int ath10k_nss_ol_vap_xmit(struct ath10k_vif *arvif,
+ 					 struct sk_buff *skb)
+ {
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -757,6 +757,60 @@ static int ath10k_peer_create(struct ath10k *ar,
+ 		return ret;
+ 	}
+ 
++	/* pmap-synth (99933): AP self peer on handed radio,
++	 * vdev 0 only (the evidenced {66,50} scope).  Dump
++	 * shared pmap/peer_pool, then peer_delete(broadcast)
++	 * discriminator; synthesise only if an unmap pins
++	 * the broadcast id in-window.  See nss_ol.c. */
++	if (vif && !sta && vdev_id == 0 &&
++	    ath10k_nss_ol_pmap_enabled(ar)) {
++		static const u8 bcast[ETH_ALEN] = { 0xff, 0xff, 0xff,
++						    0xff, 0xff, 0xff };
++		bool already;
++		int cnt0, last0, cnt1, last1, del_ret, re_ret;
++
++		spin_lock_bh(&ar->data_lock);
++		already = !!ath10k_peer_find(ar, vdev_id, addr);
++		spin_unlock_bh(&ar->data_lock);
++		ath10k_info(ar,
++			    "nss_ol pmap-probe begin vdev=%u addr=%pM already_mapped=%d\n",
++			    vdev_id, addr, already);
++		if (!already) {
++			ath10k_nss_ol_pmap_dump(ar, addr, "pre-bcast-delete");
++			ath10k_nss_ol_pmap_unmap_state(ar, &cnt0, &last0);
++			del_ret = ath10k_wmi_peer_delete(ar, vdev_id,
++							 bcast);
++			ath10k_info(ar,
++				    "nss_ol pmap-probe delete-bcast ret=%d unmap_count=%d last=%d wait500ms begin\n",
++				    del_ret, cnt0, last0);
++			msleep(500);
++			ath10k_nss_ol_pmap_unmap_state(ar, &cnt1, &last1);
++			ath10k_info(ar,
++				    "nss_ol pmap-probe delete-bcast wait500ms done unmap_count=%d last=%d delta=%d\n",
++				    cnt1, last1, cnt1 - cnt0);
++			ath10k_nss_ol_pmap_dump(ar, addr, "post-bcast-delete");
++			if (cnt1 > cnt0 && (last1 == 50 || last1 == 66)) {
++				int bcast_id = last1;
++				int self_id = (bcast_id == 50) ? 66 : 50;
++
++				re_ret = ath10k_wmi_peer_create(ar, vdev_id,
++								bcast,
++								WMI_PEER_TYPE_DEFAULT);
++				ath10k_info(ar,
++					    "nss_ol pmap-probe pinned bcast_id=%d self_id=%d recreate-bcast ret=%d\n",
++					    bcast_id, self_id, re_ret);
++				ath10k_nss_ol_pmap_synth_register(ar, vdev_id,
++								  self_id,
++								  bcast_id,
++								  addr);
++			} else {
++				ath10k_info(ar,
++					    "nss_ol pmap-probe inconclusive delta=%d last=%d delete_ret=%d no-synth\n",
++					    cnt1 - cnt0, last1, del_ret);
++			}
++		}
++	}
++
+ 	ret = ath10k_wait_for_peer_created(ar, vdev_id, addr);
+ 	if (ret) {
+ 		ath10k_warn(ar, "failed to wait for created wmi peer %pM on vdev %i: %i\n",

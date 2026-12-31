@@ -1,0 +1,102 @@
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.c
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c
+@@ -2175,6 +2175,99 @@
+ 			    ce5->nentries, ce5fix_before,
+ 			    ce5fix_after, ce5->sw_index);
+ 	}
++
++	/* ce5fix2 (99952): single-variable follow-up to
++	 * ce5fix f1.  Flags clear took effect (census
++	 * fl_nz=0) yet the trap recurred at the identical
++	 * point: ce_total=510, ce5_drri wrapped onto slot 2
++	 * (sw-1 at quiesce, the one descriptor NSS never
++	 * reposted), PC=40014A9C, A6=0; window showed the
++	 * residue addr ...780 still in slot 2 with flags
++	 * already 0000.  So replace that one descriptor
++	 * with a normal host buffer here: after quiesce/
++	 * reclaim (ring empty, host-owned, CE5 IRQ masked,
++	 * NAPI synchronised) and the 99951 flags clear,
++	 * before INIT hands the ring to NSS.  Slot is
++	 * located dynamically as (sw-1) & mask, not
++	 * hard-coded.  Buffer form mirrors stock pci CE
++	 * posting (__ath10k_pci_rx_post_buf): skb of
++	 * src_sz_max (CE5: 512) usable bytes,
++	 * dma_map_single(DMA_FROM_DEVICE) over
++	 * len+tailroom, descriptor addr=paddr, nbytes=0,
++	 * flags=0, per_transfer_context=skb with RXCB
++	 * paddr registered.  One deliberate deviation:
++	 * skb data is aligned up to 256 bytes so the
++	 * descriptor addr is ...00 like the 511 NSS-
++	 * reposted descriptors, not ...780 like the
++	 * residue; usable tailroom stays >= src_sz_max.
++	 * The skb/mapping are leaked on purpose (hot-
++	 * swapped module, planned reboot reclaims);
++	 * freeing on any path would risk use-after-free
++	 * once NSS owns the ring.  If this survives past
++	 * ce_total=510 with drri advancing beyond the
++	 * slot, the residue addr is convicted and the fix
++	 * holds; a repeat trap on the same slot points at
++	 * NSS-internal per-slot state. */
++	{
++		struct ce_desc *ce5fix2_base =
++			ce5->base_addr_owner_space;
++		unsigned int ce5fix2_slot =
++			(ce5->sw_index - 1) & ce5->nentries_mask;
++		struct ce_desc *ce5fix2_desc =
++			&ce5fix2_base[ce5fix2_slot];
++		unsigned int ce5fix2_bufsz =
++			ce->ce_states[5].src_sz_max;
++		struct sk_buff *ce5fix2_skb;
++		dma_addr_t ce5fix2_paddr;
++		unsigned long ce5fix2_align_off;
++
++		ce5fix2_skb = alloc_skb(ce5fix2_bufsz + 512,
++					GFP_KERNEL);
++		if (!ce5fix2_skb) {
++			ath10k_err(ar,
++				   "nss_ol ce5fix2 alloc failed sw=%u slot=%u old_addr=%08x\n",
++				   ce5->sw_index, ce5fix2_slot,
++				   __le32_to_cpu(ce5fix2_desc->addr));
++			return -ENOMEM;
++		}
++		ce5fix2_align_off =
++			(256 - ((unsigned long)ce5fix2_skb->data & 255)) & 255;
++		if (ce5fix2_align_off)
++			skb_reserve(ce5fix2_skb, ce5fix2_align_off);
++		ce5fix2_paddr = dma_map_single(ar->dev,
++					       ce5fix2_skb->data,
++					       ce5fix2_skb->len +
++					       skb_tailroom(ce5fix2_skb),
++					       DMA_FROM_DEVICE);
++		if (dma_mapping_error(ar->dev, ce5fix2_paddr)) {
++			ath10k_err(ar,
++				   "nss_ol ce5fix2 dma_map failed sw=%u slot=%u old_addr=%08x\n",
++				   ce5->sw_index, ce5fix2_slot,
++				   __le32_to_cpu(ce5fix2_desc->addr));
++			dev_kfree_skb_any(ce5fix2_skb);
++			return -EIO;
++		}
++		ATH10K_SKB_RXCB(ce5fix2_skb)->paddr = ce5fix2_paddr;
++		ath10k_info(ar,
++			    "nss_ol ce5fix2 replacing CE5 dest residue descriptor sw=%u slot=%u old_addr=%08x old_nbytes=%u old_flags=%04x new_addr=%08x new_align256=%lu bufsz=%u tailroom=%u ctx_old=%p\n",
++			    ce5->sw_index, ce5fix2_slot,
++			    __le32_to_cpu(ce5fix2_desc->addr),
++			    __le16_to_cpu(ce5fix2_desc->nbytes),
++			    __le16_to_cpu(ce5fix2_desc->flags),
++			    (u32)ce5fix2_paddr,
++			    (unsigned long)ce5fix2_paddr & 255,
++			    ce5fix2_bufsz,
++			    skb_tailroom(ce5fix2_skb),
++			    ce5->per_transfer_context[ce5fix2_slot]);
++		ce5fix2_desc->addr = __cpu_to_le32((u32)ce5fix2_paddr);
++		ce5fix2_desc->nbytes = 0;
++		ce5fix2_desc->flags = 0;
++		ce5->per_transfer_context[ce5fix2_slot] = ce5fix2_skb;
++		/* Descriptor ring is coherent (reclaim writes
++		 * nbytes the same way); wmb orders the replace
++		 * before the INIT message that follows. */
++		wmb();
++	}
+ 
+ 	ath10k_info(ar,
+ 		    "nss_ol quiesced: CE4 src %u/%u CE5 dest %u/%u alloc_idx %u fill_cnt %d\n",

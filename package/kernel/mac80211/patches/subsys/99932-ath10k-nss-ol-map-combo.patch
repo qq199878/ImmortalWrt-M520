@@ -1,0 +1,134 @@
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.c
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c
+@@ -43,6 +43,14 @@
+ #define ATH10K_NSS_OL_FRAG_DESC_SIZE	20
+ #define ATH10K_NSS_OL_FRAG_ALLOC_STRIDE	64
+ #define ATH10K_NSS_OL_TX_DESC_STRIDE	24
++/* map-combo (99932): target_type=10 restored (99917 target9
++ * omitted) so INIT target matches the umac bundle
++ * frag/wlanextdesc_size=20 + desc_pool=1424 already in
++ * use; peer_map deformation was only ever observed at 9.
++ * qstate is a module param (nss_ol_bankcfg_qstate=1 this
++ * shot, umac q_state valid); both values are logged at
++ * send time below so the shot proves what was sent.
++ */
+ #define ATH10K_NSS_OL_TARGET_TYPE	10 /* Cascade; 9882 has no own type */
+ #define ATH10K_NSS_OL_PEER_POOL_SIZE	(256 * 1024)
+ #define ATH10K_NSS_OL_PEER_POOL_LEN	175000
+@@ -540,6 +548,23 @@
+ 				    "nss_ol htt-event-relay ce_cb after=%*ph\n",
+ 				    dump_len, after);
+ 	}
++	/* map-combo peer-probe: decode clean peer_map/unmap
++	 * ids explicitly so teardown ordering (which unmap
++	 * answers peer_delete(self) vs vdev_delete) is
++	 * readable without parsing the hex dump.  Layout
++	 * after HTC pull: data[0]=type, peer_map vdev@1
++	 * peer_id le16@2 mac@4; unmap peer_id le16@2. */
++	if (fwd && type == HTT_T2H_MSG_TYPE_PEER_UNMAP &&
++	    skb->len >= 4)
++		ath10k_info(ar, "nss_ol peer-probe unmap peer_id=%u\n",
++			    skb->data[2] | (skb->data[3] << 8));
++	if (fwd && type == HTT_T2H_MSG_TYPE_PEER_MAP &&
++	    skb->len >= 10)
++		ath10k_info(ar,
++			    "nss_ol peer-probe map vdev=%u peer_id=%u addr=%pM\n",
++			    skb->data[1],
++			    skb->data[2] | (skb->data[3] << 8),
++			    &skb->data[4]);
+ 	if (fwd) {
+ 		atomic64_inc(&radio->ce_fwd);
+ 		/* Handler returns release=true when caller frees
+@@ -1088,8 +1113,11 @@
+ 		return ret;
+ 	}
+ 	radio->bank_cfg_sent = true;
+-	ath10k_info(ar, "nss_ol bank_cfg sent frag=%pad pmap=%pad\n",
+-		    &radio->frag_paddr, &radio->pmap_paddr);
++	ath10k_info(ar,
++		    "nss_ol bank_cfg sent map-combo qstate=%d info=0x%x desc_size=%u frag=%pad pmap=%pad\n",
++		    ath10k_nss_ol_bankcfg_qstate, cfg->info,
++		    cfg->desc_size, &radio->frag_paddr,
++		    &radio->pmap_paddr);
+ 	return 0;
+ }
+ 
+@@ -1627,7 +1655,8 @@
+ 	msg->msg.initmsg.ce_rx_state.ctrl_addr =
+ 		ce_priv->ce_states[5].ctrl_addr;
+ 	ath10k_info(ar,
+-		    "nss_ol INIT ce4 ctrl=%x sw=%u write=%u ce5 ctrl=%x sw=%u write=%u hw=%u pci_mem=%x\n",
++		    "nss_ol INIT map-combo target_type=%u ce4 ctrl=%x sw=%u write=%u ce5 ctrl=%x sw=%u write=%u hw=%u pci_mem=%x\n",
++		    msg->msg.initmsg.target_type,
+ 		    msg->msg.initmsg.ce_tx_state.ctrl_addr,
+ 		    msg->msg.initmsg.ce_tx_state.src_ring.sw_index,
+ 		    msg->msg.initmsg.ce_tx_state.src_ring.write_index,
+@@ -1723,6 +1752,11 @@
+ 	msg->msg.pdevtxinitmsg.htt_tx_desc_offset =
+ 		ATH10K_NSS_OL_TX_DESC_STRIDE;
+ 	msg->msg.pdevtxinitmsg.pmap_addr = (u32)radio->pmap_paddr;
++	ath10k_info(ar,
++		    "nss_ol TX_INIT map-combo target_type=%u desc_pool_size=%u wlanextdesc_size=%u\n",
++		    ATH10K_NSS_OL_TARGET_TYPE,
++		    msg->msg.pdevtxinitmsg.desc_pool_size,
++		    msg->msg.pdevtxinitmsg.wlanextdesc_size);
+ 	ret = ath10k_nss_ol_send_sync(radio, msg, NSS_WIFI_TX_INIT_MSG,
+ 				      sizeof(msg->msg.pdevtxinitmsg));
+ 	if (ret)
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -6048,6 +6048,34 @@
+ 		if (ret) {
+ 			ath10k_warn(ar, "failed to create vdev %i peer for AP/IBSS: %d\n",
+ 				    arvif->vdev_id, ret);
++			/* map-combo peer-probe (99932): peer_create
++			 * failed (peer_map deformed, -110 expected).
++			 * Before the err path deletes the whole
++			 * vdev, delete only the self peer by MAC
++			 * and wait ~500ms: whichever PEER_UNMAP
++			 * arrives in this window is the self peer,
++			 * the one left for vdev_delete is the
++			 * other (broadcast/second id).  No
++			 * wait_for_peer_deleted: host has no peer
++			 * object, it could only time out.  Markers
++			 * bracket both deletes; ce_cb logs each
++			 * unmap peer_id as it arrives. */
++			if (ath10k_nss_ol_handed_over(ar)) {
++				int probe_ret;
++
++				ath10k_info(ar,
++					    "nss_ol peer-probe delete-self vdev=%i addr=%pM begin\n",
++					    arvif->vdev_id, vif->addr);
++				probe_ret = ath10k_wmi_peer_delete(ar,
++							   arvif->vdev_id,
++							   vif->addr);
++				ath10k_info(ar,
++					    "nss_ol peer-probe delete-self ret=%d wait500ms begin\n",
++					    probe_ret);
++				msleep(500);
++				ath10k_info(ar,
++					    "nss_ol peer-probe delete-self wait500ms done next=vdev_delete\n");
++			}
+ 			goto err_vdev_delete;
+ 		}
+ 
+@@ -6218,8 +6246,19 @@
+ 	 * here before list_add/free_vdev_map clear; the
+ 	 * list_del/free-map restore below are harmless on
+ 	 * the INIT_LIST_HEAD entry / already-set bit. */
++	if (ath10k_nss_ol_handed_over(ar))
++		ath10k_info(ar,
++			    "nss_ol peer-probe vdev-delete begin vdev=%i (vap_delete then WMI vdev_delete)\n",
++			    arvif->vdev_id);
+ 	ath10k_nss_ol_vap_delete(ar, arvif);
+ 	ath10k_wmi_vdev_delete(ar, arvif->vdev_id);
++	if (ath10k_nss_ol_handed_over(ar)) {
++		ath10k_info(ar,
++			    "nss_ol peer-probe vdev-delete sent wait500ms begin\n");
++		msleep(500);
++		ath10k_info(ar,
++			    "nss_ol peer-probe vdev-delete wait500ms done\n");
++	}
+ 	ar->free_vdev_map |= 1LL << arvif->vdev_id;
+ 	spin_lock_bh(&ar->data_lock);
+ 	list_del(&arvif->list);

@@ -1,0 +1,287 @@
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -5330,15 +5330,32 @@
+ 	}
+ 
+ 	ath10k_nss_ol_e1_host_marker(ar, "mac-after-pmf_qos");
+-	param = ar->wmi.pdev_param->dynamic_bw;
+-	ret = ath10k_wmi_pdev_set_param(ar, param, 1);
+-	if (ret) {
+-		ath10k_warn(ar, "failed to enable dynamic BW: %d\n", ret);
+-		goto err_core_stop;
++	if (ath10k_nss_ol_handed_over(ar)) {
++		/* batch案 (stage17-hostact): skip ALL remaining mac
++		 * init WMI in ath10k_start when handed over (keeps
++		 * pktlog/leds/pmf skips); per-item log proves each
++		 * skip, cond= shows whether it would have fired. */
++		ath10k_info(ar,
++			    "nss_ol batch dynamic_bw skipped handed_over param=%d\n",
++			    ar->wmi.pdev_param->dynamic_bw);
++		ret = 0;
++	} else {
++		param = ar->wmi.pdev_param->dynamic_bw;
++		ret = ath10k_wmi_pdev_set_param(ar, param, 1);
++		if (ret) {
++			ath10k_warn(ar, "failed to enable dynamic BW: %d\n", ret);
++			goto err_core_stop;
++		}
+ 	}
+ 
+ 	ath10k_nss_ol_e1_host_marker(ar, "mac-after-dynamic_bw");
+-	if (test_bit(WMI_SERVICE_SPOOF_MAC_SUPPORT, ar->wmi.svc_map)) {
++	if (ath10k_nss_ol_handed_over(ar)) {
++		ath10k_info(ar,
++			    "nss_ol batch oui skipped handed_over cond=%d\n",
++			    test_bit(WMI_SERVICE_SPOOF_MAC_SUPPORT,
++				     ar->wmi.svc_map));
++		ret = 0;
++	} else if (test_bit(WMI_SERVICE_SPOOF_MAC_SUPPORT, ar->wmi.svc_map)) {
+ 		ret = ath10k_wmi_scan_prob_req_oui(ar, ar->mac_addr);
+ 		if (ret) {
+ 			ath10k_err(ar, "failed to set prob req oui: %i\n", ret);
+@@ -5347,7 +5364,12 @@
+ 	}
+ 
+ 	ath10k_nss_ol_e1_host_marker(ar, "mac-after-oui");
+-	if (test_bit(WMI_SERVICE_ADAPTIVE_OCS, ar->wmi.svc_map)) {
++	if (ath10k_nss_ol_handed_over(ar)) {
++		ath10k_info(ar,
++			    "nss_ol batch ocs skipped handed_over cond=%d\n",
++			    test_bit(WMI_SERVICE_ADAPTIVE_OCS, ar->wmi.svc_map));
++		ret = 0;
++	} else if (test_bit(WMI_SERVICE_ADAPTIVE_OCS, ar->wmi.svc_map)) {
+ 		ret = ath10k_wmi_adaptive_qcs(ar, true);
+ 		if (ret) {
+ 			ath10k_warn(ar, "failed to enable adaptive qcs: %d\n",
+@@ -5357,7 +5379,13 @@
+ 	}
+ 
+ 	ath10k_nss_ol_e1_host_marker(ar, "mac-after-ocs");
+-	if (test_bit(WMI_SERVICE_BURST, ar->wmi.svc_map)) {
++	if (ath10k_nss_ol_handed_over(ar)) {
++		ath10k_info(ar,
++			    "nss_ol batch burst skipped handed_over cond=%d param=%d\n",
++			    test_bit(WMI_SERVICE_BURST, ar->wmi.svc_map),
++			    ar->wmi.pdev_param->burst_enable);
++		ret = 0;
++	} else if (test_bit(WMI_SERVICE_BURST, ar->wmi.svc_map)) {
+ 		param = ar->wmi.pdev_param->burst_enable;
+ 		ret = ath10k_wmi_pdev_set_param(ar, param, 0);
+ 		if (ret) {
+@@ -5365,18 +5393,33 @@
+ 			goto err_core_stop;
+ 		}
+ 	}
++	ath10k_nss_ol_e1_host_marker(ar, "mac-after-burst");
+ 
+ 	ath10k_nss_ol_e1_host_marker(ar,
+ 				     "mac-after-dynamic_bw-oui-ocs-burst");
+-	param = ar->wmi.pdev_param->idle_ps_config;
+-	ret = ath10k_wmi_pdev_set_param(ar, param, 1);
+-	if (ret && ret != -EOPNOTSUPP) {
+-		ath10k_warn(ar, "failed to enable idle_ps_config: %d\n", ret);
+-		goto err_core_stop;
++	if (ath10k_nss_ol_handed_over(ar)) {
++		ath10k_info(ar,
++			    "nss_ol batch idle_ps skipped handed_over param=%d\n",
++			    ar->wmi.pdev_param->idle_ps_config);
++		ret = 0;
++	} else {
++		param = ar->wmi.pdev_param->idle_ps_config;
++		ret = ath10k_wmi_pdev_set_param(ar, param, 1);
++		if (ret && ret != -EOPNOTSUPP) {
++			ath10k_warn(ar, "failed to enable idle_ps_config: %d\n", ret);
++			goto err_core_stop;
++		}
+ 	}
+ 
+ 	ath10k_nss_ol_e1_host_marker(ar, "mac-after-idle_ps");
+-	__ath10k_set_antenna(ar, ar->cfg_tx_chainmask, ar->cfg_rx_chainmask);
++	if (ath10k_nss_ol_handed_over(ar)) {
++		ath10k_info(ar,
++			    "nss_ol batch antenna skipped handed_over tx_mask=%u rx_mask=%u\n",
++			    ar->cfg_tx_chainmask, ar->cfg_rx_chainmask);
++	} else {
++		__ath10k_set_antenna(ar, ar->cfg_tx_chainmask,
++				     ar->cfg_rx_chainmask);
++	}
+ 	ath10k_nss_ol_e1_host_marker(ar, "mac-after-antenna");
+ 
+ 	/*
+@@ -5388,16 +5431,29 @@
+ 	 * this problem.
+ 	 */
+ 
+-	param = ar->wmi.pdev_param->arp_ac_override;
+-	ret = ath10k_wmi_pdev_set_param(ar, param, 0);
+-	if (ret) {
+-		ath10k_warn(ar, "failed to set arp ac override parameter: %d\n",
+-			    ret);
+-		goto err_core_stop;
++	if (ath10k_nss_ol_handed_over(ar)) {
++		ath10k_info(ar,
++			    "nss_ol batch arp_ac skipped handed_over param=%d\n",
++			    ar->wmi.pdev_param->arp_ac_override);
++		ret = 0;
++	} else {
++		param = ar->wmi.pdev_param->arp_ac_override;
++		ret = ath10k_wmi_pdev_set_param(ar, param, 0);
++		if (ret) {
++			ath10k_warn(ar, "failed to set arp ac override parameter: %d\n",
++				    ret);
++			goto err_core_stop;
++		}
+ 	}
+ 
+ 	ath10k_nss_ol_e1_host_marker(ar, "mac-after-arp_ac");
+-	if (test_bit(ATH10K_FW_FEATURE_SUPPORTS_ADAPTIVE_CCA,
++	if (ath10k_nss_ol_handed_over(ar)) {
++		ath10k_info(ar,
++			    "nss_ol batch adaptive_cca skipped handed_over cond=%d\n",
++			    test_bit(ATH10K_FW_FEATURE_SUPPORTS_ADAPTIVE_CCA,
++				     ar->running_fw->fw_file.fw_features));
++		ret = 0;
++	} else if (test_bit(ATH10K_FW_FEATURE_SUPPORTS_ADAPTIVE_CCA,
+ 		     ar->running_fw->fw_file.fw_features)) {
+ 		ret = ath10k_wmi_pdev_enable_adaptive_cca(ar, 1,
+ 							  WMI_CCA_DETECT_LEVEL_AUTO,
+@@ -5408,21 +5464,35 @@
+ 			goto err_core_stop;
+ 		}
+ 	}
++	ath10k_nss_ol_e1_host_marker(ar, "mac-after-adaptive_cca");
+ 
+ 	ath10k_nss_ol_e1_host_marker(ar,
+ 				     "mac-after-arp_ac-adaptive_cca");
+-	param = ar->wmi.pdev_param->ani_enable;
+-	ret = ath10k_wmi_pdev_set_param(ar, param, 1);
+-	if (ret) {
+-		ath10k_warn(ar, "failed to enable ani by default: %d\n",
+-			    ret);
+-		goto err_core_stop;
++	if (ath10k_nss_ol_handed_over(ar)) {
++		ath10k_info(ar,
++			    "nss_ol batch ani skipped handed_over param=%d\n",
++			    ar->wmi.pdev_param->ani_enable);
++		ret = 0;
++	} else {
++		param = ar->wmi.pdev_param->ani_enable;
++		ret = ath10k_wmi_pdev_set_param(ar, param, 1);
++		if (ret) {
++			ath10k_warn(ar, "failed to enable ani by default: %d\n",
++				    ret);
++			goto err_core_stop;
++		}
+ 	}
+ 
+ 	ar->ani_enabled = true;
+ 
+ 	ath10k_nss_ol_e1_host_marker(ar, "mac-after-ani");
+-	if (ath10k_peer_stats_enabled(ar)) {
++	if (ath10k_nss_ol_handed_over(ar)) {
++		ath10k_info(ar,
++			    "nss_ol batch peerstats skipped handed_over cond=%d param=%d\n",
++			    ath10k_peer_stats_enabled(ar),
++			    ar->wmi.pdev_param->peer_stats_update_period);
++		ret = 0;
++	} else if (ath10k_peer_stats_enabled(ar)) {
+ 		param = ar->wmi.pdev_param->peer_stats_update_period;
+ 		ret = ath10k_wmi_pdev_set_param(ar, param,
+ 						PEER_DEFAULT_STATS_UPDATE_PERIOD);
+@@ -5436,7 +5506,20 @@
+ 
+ 	ath10k_nss_ol_e1_host_marker(ar, "mac-after-peerstats");
+ 	param = ar->wmi.pdev_param->enable_btcoex;
+-	if (test_bit(WMI_SERVICE_COEX_GPIO, ar->wmi.svc_map) &&
++	if (ath10k_nss_ol_handed_over(ar)) {
++		ath10k_info(ar,
++			    "nss_ol batch btcoex skipped handed_over cond=%d param=%d\n",
++			    test_bit(WMI_SERVICE_COEX_GPIO, ar->wmi.svc_map) &&
++			    test_bit(ATH10K_FW_FEATURE_BTCOEX_PARAM,
++				     ar->running_fw->fw_file.fw_features) &&
++			    ar->coex_support, param);
++		if (test_bit(WMI_SERVICE_COEX_GPIO, ar->wmi.svc_map) &&
++		    test_bit(ATH10K_FW_FEATURE_BTCOEX_PARAM,
++			     ar->running_fw->fw_file.fw_features) &&
++		    ar->coex_support)
++			clear_bit(ATH10K_FLAG_BTCOEX, &ar->dev_flags);
++		ret = 0;
++	} else if (test_bit(WMI_SERVICE_COEX_GPIO, ar->wmi.svc_map) &&
+ 	    test_bit(ATH10K_FW_FEATURE_BTCOEX_PARAM,
+ 		     ar->running_fw->fw_file.fw_features) &&
+ 	    ar->coex_support) {
+@@ -5450,7 +5533,13 @@
+ 	}
+ 
+ 	ath10k_nss_ol_e1_host_marker(ar, "mac-after-btcoex");
+-	if (test_bit(WMI_SERVICE_BB_TIMING_CONFIG_SUPPORT, ar->wmi.svc_map)) {
++	if (ath10k_nss_ol_handed_over(ar)) {
++		ath10k_info(ar,
++			    "nss_ol batch bb_timing skipped handed_over cond=%d\n",
++			    test_bit(WMI_SERVICE_BB_TIMING_CONFIG_SUPPORT,
++				     ar->wmi.svc_map));
++		ret = 0;
++	} else if (test_bit(WMI_SERVICE_BB_TIMING_CONFIG_SUPPORT, ar->wmi.svc_map)) {
+ 		ret = __ath10k_fetch_bb_timing_dt(ar, &bb_timing);
+ 		if (!ret) {
+ 			ret = ath10k_wmi_pdev_bb_timing(ar, &bb_timing);
+@@ -5462,14 +5551,29 @@
+ 			}
+ 		}
+ 	}
++	ath10k_nss_ol_e1_host_marker(ar, "mac-after-bbtiming");
+ 
+ 	ath10k_nss_ol_e1_host_marker(ar,
+ 				     "mac-after-ani-peerstats-btcoex-bbtiming");
+ 	ar->num_started_vdevs = 0;
+-	ath10k_regd_update(ar);
++	if (ath10k_nss_ol_handed_over(ar)) {
++		ath10k_info(ar,
++			    "nss_ol batch regd skipped handed_over\n");
++	} else {
++		ath10k_regd_update(ar);
++	}
++	ath10k_nss_ol_e1_host_marker(ar, "mac-after-regd");
+ 
+ 	ath10k_spectral_start(ar);
+-	ath10k_thermal_set_throttling(ar);
++	ath10k_nss_ol_e1_host_marker(ar, "mac-after-spectral");
++	if (ath10k_nss_ol_handed_over(ar)) {
++		ath10k_info(ar,
++			    "nss_ol batch thermal skipped handed_over cond=%d\n",
++			    test_bit(WMI_SERVICE_THERM_THROT, ar->wmi.svc_map));
++	} else {
++		ath10k_thermal_set_throttling(ar);
++	}
++	ath10k_nss_ol_e1_host_marker(ar, "mac-after-thermal");
+ 
+ 	ar->radar_conf_state = ATH10K_RADAR_CONFIRMATION_IDLE;
+ 	ath10k_nss_ol_e1_host_marker(ar, "mac-start-return");
+@@ -5817,6 +5921,7 @@
+ 		   arvif->vdev_id, arvif->vdev_type, arvif->vdev_subtype,
+ 		   arvif->beacon_buf ? "single-buf" : "per-skb");
+ 
++	ath10k_nss_ol_e1_host_marker(ar, "mac-before-vdev_create");
+ 	ret = ath10k_wmi_vdev_create(ar, arvif->vdev_id, arvif->vdev_type,
+ 				     arvif->vdev_subtype, vif->addr);
+ 	if (ret) {
+@@ -5824,6 +5929,7 @@
+ 			    arvif->vdev_id, ret);
+ 		goto err;
+ 	}
++	ath10k_nss_ol_e1_host_marker(ar, "mac-after-vdev_create");
+ 
+ 	if (test_bit(WMI_SERVICE_VDEV_DISABLE_4_ADDR_SRC_LRN_SUPPORT,
+ 		     ar->wmi.svc_map)) {
+@@ -5984,9 +6090,11 @@
+ 
+ 	/* NSS OL wifi_vdev registration (stage>=3 only, else no-op).
+ 	 * Sets IEEE80211_OFFLOAD_NSS_OL so mac80211 skips virt_if. */
++	ath10k_nss_ol_e1_host_marker(ar, "mac-before-vap_create");
+ 	ret = ath10k_nss_ol_vap_create(ar, arvif, vif);
+ 	if (ret)
+ 		goto err_peer_delete;
++	ath10k_nss_ol_e1_host_marker(ar, "mac-add_interface-return");
+ 
+ 	mutex_unlock(&ar->conf_mutex);
+ 	return 0;

@@ -1,0 +1,191 @@
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.c
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c
+@@ -171,6 +171,21 @@
+ 	atomic64_t mgmt_emsg;
+ 	atomic64_t mgmt_compl;
+ 	atomic64_t mgmt_drop;
++	/* htt-event-relay (99929): ce_cb/ext_cb accounting.
++	 * dummy_ndev is the net_device registered with
++	 * nss_register_wifi_if: nss-drv dispatch dereferences
++	 * ndev->features / real_num_rx_queues before calling
++	 * ce_cb/ext_cb, so passing (struct net_device *)radio
++	 * was an out-of-bounds read on a ~200B struct.  The
++	 * embedded zero-initialised dummy (features=0,
++	 * real_num_rx_queues=0, never registered with the
++	 * net stack) makes those reads land in-bounds;
++	 * callbacks recover the radio via container_of. */
++	atomic64_t ce_fwd;
++	atomic64_t ce_drop;
++	atomic64_t ext_drop;
++	atomic_t ce_diag;
++	struct net_device dummy_ndev;
+ };
+ 
+ struct ath10k_nss_ol_vap {
+@@ -299,15 +314,114 @@
+ 
+ /* ---- callbacks ---------------------------------------------------- */
+ 
++/* htt-event-relay (99929): umac OL form.  CE5 belongs to NSS,
++ * which forwards the HTT T2H buffers it does not consume back
++ * to the host via ce_cb; umac feeds them to its native HTT T2H
++ * handler (htt_t2h_msg_handler_fast, skb_pull(8) for the HTC
++ * header).  ath10k's handler has no OL flag, so forward only
++ * control indications (peer_map/unmap is what
++ * ath10k_wait_for_peer_created waits on -- WMI events stay on
++ * CE2 and were never the blocker); data-plane indications
++ * (RX_IND/TX_COMPL/credit/fetch) belong to NSS and are dropped
++ * counted, else host+NSS double-consume rx_ring/txdone. */
++static bool ath10k_nss_ol_ce_whitelisted(enum htt_t2h_msg_type type,
++					 unsigned int len)
++{
++	switch (type) {
++	case HTT_T2H_MSG_TYPE_PEER_MAP:
++		return len >= 1 + sizeof(struct htt_rx_peer_map);
++	case HTT_T2H_MSG_TYPE_PEER_UNMAP:
++		return len >= 1 + sizeof(struct htt_rx_peer_unmap);
++	case HTT_T2H_MSG_TYPE_RX_ADDBA:
++		return len >= 1 + sizeof(struct htt_rx_addba);
++	case HTT_T2H_MSG_TYPE_RX_DELBA:
++		return len >= 1 + sizeof(struct htt_rx_delba);
++	case HTT_T2H_MSG_TYPE_SEC_IND:
++		return len >= 1 + sizeof(struct htt_security_indication);
++	case HTT_T2H_MSG_TYPE_CHAN_CHANGE:
++		return len >= 1 + sizeof(struct htt_channel_change);
++	case HTT_T2H_MSG_TYPE_MGMT_TX_COMPLETION:
++		return len >= 1 + sizeof(struct htt_mgmt_tx_completion);
++	default:
++		return false;
++	}
++}
++
++static enum htt_t2h_msg_type
++ath10k_nss_ol_ce_mapped(struct ath10k *ar, u8 raw, bool *valid)
++{
++	*valid = raw < ar->htt.t2h_msg_types_max;
++	return *valid ? ar->htt.t2h_msg_types[raw] :
++			HTT_T2H_MSG_TYPE_VERSION_CONF;
++}
++
+ static void ath10k_nss_ol_ce_cb(struct net_device *netdev,
+ 				struct sk_buff *skb,
+ 				struct napi_struct *napi)
+ {
+-	/* CE raw/exception channel. Format unverified on wave-1.
+-	 * HTT T2H control messages (peer_map, TX complete, ADDBA)
+-	 * are expected to surface here or on the special channel
+-	 * once CE5 belongs to NSS; dropping them is bring-up only.
+-	 */
++	struct ath10k_nss_ol_radio *radio =
++		container_of(netdev, struct ath10k_nss_ol_radio,
++			     dummy_ndev);
++	struct ath10k *ar = radio->ar;
++	u8 head[16] = {};
++	unsigned int orig_len = skb->len;
++	unsigned int off = 0;
++	enum htt_t2h_msg_type type;
++	bool valid, fwd;
++	u8 raw;
++
++	if (skb_is_nonlinear(skb) && skb_linearize(skb))
++		goto drop;
++	if (!pskb_may_pull(skb, min_t(unsigned int, skb->len, 32)))
++		goto drop;
++	memcpy(head, skb->data, min_t(unsigned int, skb->len, 16));
++
++	/* HTC header: eid/flags/le16 len + 4B.  umac pulls 8
++	 * unconditionally; whether NSS forwards raw CE5 buffers
++	 * (header present) is unverified on wave-1, so decide
++	 * from the header signature: plausible eid and the HTC
++	 * length matching the remaining skb.  Fall back to the
++	 * umac form (pull 8) unless offset 0 already decodes as
++	 * a whitelisted control type and offset 8 does not. */
++	if (skb->len > 8) {
++		u16 htc_len = skb->data[2] | (skb->data[3] << 8);
++		bool htc_sig = skb->data[0] < 16 &&
++			       (htc_len == skb->len - 8 ||
++				htc_len == skb->len);
++		bool v8, v0;
++		enum htt_t2h_msg_type t8 =
++			ath10k_nss_ol_ce_mapped(ar, skb->data[8], &v8);
++		enum htt_t2h_msg_type t0 =
++			ath10k_nss_ol_ce_mapped(ar, skb->data[0], &v0);
++
++		if (htc_sig || (v8 && ath10k_nss_ol_ce_whitelisted(t8, skb->len - 8)) ||
++		    !(v0 && ath10k_nss_ol_ce_whitelisted(t0, skb->len)))
++			off = 8;
++	}
++	if (off)
++		skb_pull(skb, off);
++	if (!skb->len)
++		goto drop;
++	raw = skb->data[0];
++	type = ath10k_nss_ol_ce_mapped(ar, raw, &valid);
++	fwd = valid && ath10k_nss_ol_ce_whitelisted(type, skb->len);
++
++	if (atomic_inc_return(&radio->ce_diag) <= 128 || fwd)
++		ath10k_info(ar,
++			    "nss_ol htt-event-relay ce_cb len=%u off=%u raw=%u type=%d valid=%d fwd=%d head=%16ph fwd_total=%lld drop_total=%lld\n",
++			    orig_len, off, raw, type, valid, fwd, head,
++			    atomic64_read(&radio->ce_fwd),
++			    atomic64_read(&radio->ce_drop));
++	if (fwd) {
++		atomic64_inc(&radio->ce_fwd);
++		/* Handler returns release=true when caller frees
++		 * (native path: ath10k_htt_htc_t2h_msg_handler). */
++		if (ath10k_htt_t2h_msg_handler(ar, skb))
++			dev_kfree_skb_any(skb);
++		return;
++	}
++drop:
++	atomic64_inc(&radio->ce_drop);
+ 	dev_kfree_skb_any(skb);
+ }
+ 
+@@ -315,6 +429,21 @@
+ 				 struct sk_buff *skb,
+ 				 struct napi_struct *napi)
+ {
++	struct ath10k_nss_ol_radio *radio =
++		container_of(netdev, struct ath10k_nss_ol_radio,
++			     dummy_ndev);
++	u8 head[16] = {};
++
++	atomic64_inc(&radio->ext_drop);
++	if (atomic64_read(&radio->ext_drop) <= 16 &&
++	    pskb_may_pull(skb, min_t(unsigned int, skb->len, 16))) {
++		memcpy(head, skb->data,
++		       min_t(unsigned int, skb->len, 16));
++		ath10k_info(radio->ar,
++			    "nss_ol htt-event-relay ext_cb drop len=%u head=%16ph total=%lld\n",
++			    skb->len, head,
++			    atomic64_read(&radio->ext_drop));
++	}
+ 	dev_kfree_skb_any(skb);
+ }
+ 
+@@ -892,6 +1021,14 @@
+ 	radio->state = ATH10K_NSS_OL_CLAIMED;
+ 	init_completion(&radio->ack_done);
+ 	spin_lock_init(&radio->mgmt_lock);
++	/* dummy netdev for nss_register_wifi_if (99929): zeroed
++	 * by kzalloc; name only for identification, never
++	 * register_netdev()ed. */
++	snprintf(radio->dummy_ndev.name,
++		 sizeof(radio->dummy_ndev.name), "nss-ol-dummy%u",
++		 radio_id);
++	radio->dummy_ndev.features = 0;
++	radio->dummy_ndev.real_num_rx_queues = 0;
+ 	ath10k_nss_ol_radios[radio_id] = radio;
+ 	mutex_unlock(&ath10k_nss_ol_lock);
+ 	ath10k_info(ar,
+@@ -1323,7 +1460,8 @@
+ 					  ath10k_nss_ol_ce_cb,
+ 					  ath10k_nss_ol_ext_cb,
+ 					  ath10k_nss_ol_event_cb,
+-					  (struct net_device *)radio, 0);
++					  &radio->dummy_ndev, 0);
++	ath10k_info(ar, "nss_ol htt-event-relay registered dummy-netdev ce_cb whitelist peer_map/unmap/addba/delba/sec_ind/chan_change/mgmt_compl\n");
+ 	if (!radio->ctx) {
+ 		ret = -EIO;
+ 		goto err_unquiesce;

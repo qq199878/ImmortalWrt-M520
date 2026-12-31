@@ -1,0 +1,34 @@
+--- a/drivers/net/wireless/ath/ath10k/mac.c	2026-12-30 19:19:59.644515938 +0000
++++ b/drivers/net/wireless/ath/ath10k/mac.c	2026-12-30 19:19:59.678515938 +0000
+@@ -1863,6 +1863,31 @@
+ 	struct sk_buff *bcn;
+ 	int ret;
+ 
++	/* unsup (99938 log-only variant): beacon template suppression REMOVED.  tx
++	 * trapped NSS (PC 40017930) ~27ms after first
++	 * probe-resp submit, right after a BSS_CHANGED_BEACON
++	 * (0x100) template update, mgmt=0 already excluding
++	 * MGMT_SEND.  Suppress ONLY the beacon template
++	 * update on the quiesced radio: no beacon template
++	 * fetch, no ath10k_wmi_bcn_tmpl.  All else identical
++	 * (beacon_tx_mode/dtim params, BEACON_ENABLED vdev_up,
++	 * probe-resp template, pair+scan_fake, fill1000, skip
++	 * set, 5GHz gate, mgmt=0).  offload= records whether
++	 * the template WMI would have fired at all. */
++	if (ath10k_nss_ol_quiesced(ar)) {
++		static atomic_t bcn_log_cnt = ATOMIC_INIT(0);
++		int bn = atomic_inc_return(&bcn_log_cnt);
++
++		if (bn <= 8 || bn % 50 == 0)
++			ath10k_info(ar,
++				    "nss_ol beacon-tmpl-pass n=%d vdev=%u offload=%d is_up=%d\n",
++				    bn, arvif->vdev_id,
++				    test_bit(WMI_SERVICE_BEACON_OFFLOAD,
++					     ar->wmi.svc_map),
++				    arvif->is_up);
++		/* unsup: fall through, template sent */
++	}
++
+ 	if (!test_bit(WMI_SERVICE_BEACON_OFFLOAD, ar->wmi.svc_map))
+ 		return 0;
+ 

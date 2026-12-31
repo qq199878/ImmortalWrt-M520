@@ -1,0 +1,199 @@
+Subject: [PATCH] ath10k: NSS OL birth startup sequence
+
+core_start begin hook, RX refill suppression under birth,
+bank cfg inside htt_setup (ver_req -> bank -> rx_ring_cfg),
+replenish/refill gates, RX ring leak gate, recovery gate,
+claim/unclaim at register, deinit/deinit_post error paths.
+All no-ops when OL compiled out or disabled.
+---
+--- a/drivers/net/wireless/ath/ath10k/core.c
++++ b/drivers/net/wireless/ath/ath10k/core.c
+@@ -2585,6 +2585,9 @@
+ 
+ void ath10k_core_start_recovery(struct ath10k *ar)
+ {
++	/* NSS OL: recovery would realloc rings NSS still owns. */
++	if (ath10k_nss_ol_recovery_blocked(ar))
++		return;
+ 	/* Use workqueue_aux to avoid blocking recovery tracking */
+ 	queue_work(ar->workqueue_aux, &ar->recovery_check_work);
+ }
+@@ -3034,6 +3037,13 @@
+ 
+ 	lockdep_assert_held(&ar->conf_mutex);
+ 
++	/* NSS OL birth arming (operational starts only; probe-fw
++	 * and UTF starts are no-ops).  Must precede hif_start CE
++	 * buffer posting and the HTT RX refill below. */
++	status = ath10k_nss_ol_radio_begin(ar);
++	if (status)
++		return status;
++
+ 	clear_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags);
+ 
+ 	ar->running_fw = fw;
+@@ -3304,10 +3314,15 @@
+ 		}
+ 	}
+ 
+-	status = ath10k_htt_rx_ring_refill(ar);
+-	if (status) {
+-		ath10k_err(ar, "failed to refill htt rx ring: %d\n", status);
+-		goto err_hif_stop;
++	/* NSS OL birth: host must not refill the HTT RX ring;
++	 * alloc_idx stays 0, rx_ring_cfg fw_idx_init_val reads 0,
++	 * and NSS HTT_INIT does the first fill after the Q point. */
++	if (!ath10k_nss_ol_birth(ar)) {
++		status = ath10k_htt_rx_ring_refill(ar);
++		if (status) {
++			ath10k_err(ar, "failed to refill htt rx ring: %d\n", status);
++			goto err_hif_stop;
++		}
+ 	}
+ 
+ 	if (ar->max_num_vdevs >= 64)
+@@ -3326,10 +3341,11 @@
+ 		}
+ 	}
+ 
+-	/* NSS OL radio init after htt_setup (bank cfg must precede
+-	 * any TX/vdev).  No-op unless nss_ol_enable=1.  Failure is
+-	 * fatal only in stage>=2 draft paths; stage 1 probe failure
+-	 * also aborts start so the operator notices. */
++	/* NSS OL Q point after htt_setup (bank cfg already sent
++	 * inside htt_setup, umac order).  Stage 1: no-op.  Stage
++	 * >=2: quiesce + ring handover, or refuse.  Any failure
++	 * aborts the start so the operator notices; pre-POST_RECV
++	 * failures leave a clean host radio for the next start. */
+ 	status = ath10k_nss_ol_radio_init(ar);
+ 	if (status)
+ 		goto err_hif_stop;
+@@ -3351,7 +3367,9 @@
+ 	return 0;
+ 
+ err_hif_stop:
++	ath10k_nss_ol_radio_deinit(ar);
+ 	ath10k_hif_stop(ar);
++	ath10k_nss_ol_radio_deinit_post(ar);
+ err_htt_rx_detach:
+ 	ath10k_htt_rx_free(&ar->htt);
+ err_htt_tx_detach:
+@@ -3359,6 +3377,11 @@
+ err_wmi_detach:
+ 	ath10k_wmi_detach(ar);
+ err:
++	/* No-op if deinit_post already ran via err_hif_stop, or
++	 * OL never began (probe-fw/UTF/masked radio).  Covers
++	 * pre-hif_start failures where pools were allocated but
++	 * never shared with the firmware. */
++	ath10k_nss_ol_radio_deinit_post(ar);
+ 	return status;
+ }
+ EXPORT_SYMBOL(ath10k_core_start);
+@@ -3398,6 +3421,7 @@
+ 		ath10k_wait_for_suspend(ar, WMI_PDEV_SUSPEND_AND_DISABLE_INTR);
+ 
+ 	ath10k_hif_stop(ar);
++	ath10k_nss_ol_radio_deinit_post(ar);
+ 	ath10k_htt_tx_stop(&ar->htt);
+ 	ath10k_htt_rx_free(&ar->htt);
+ 	ath10k_wmi_detach(ar);
+@@ -3643,6 +3667,9 @@
+ {
+ 	ar->bus_param = *bus_params;
+ 
++	/* NSS OL: claim probe-order radio_id before probe-fw. */
++	ath10k_nss_ol_radio_claim(ar);
++
+ 	queue_work(ar->workqueue, &ar->register_work);
+ 
+ 	/* OpenWrt requires all PHYs to be initialized to create the
+@@ -3663,6 +3690,7 @@
+ void ath10k_core_unregister(struct ath10k *ar)
+ {
+ 	cancel_work_sync(&ar->register_work);
++	ath10k_nss_ol_radio_unclaim(ar);
+ 
+ 	if (!test_bit(ATH10K_FLAG_CORE_REGISTERED, &ar->dev_flags))
+ 		return;
+--- a/drivers/net/wireless/ath/ath10k/htt.c
++++ b/drivers/net/wireless/ath/ath10k/htt.c
+@@ -12,6 +12,7 @@
+ #include "core.h"
+ #include "debug.h"
+ #include "hif.h"
++#include "nss_ol.h"
+ 
+ static const enum htt_t2h_msg_type htt_main_t2h_msg_types[] = {
+ 	[HTT_MAIN_T2H_MSG_TYPE_VERSION_CONF] = HTT_T2H_MSG_TYPE_VERSION_CONF,
+@@ -413,6 +414,15 @@
+ 		return status;
+ 	}
+ 
++	/* NSS OL (stage>=1): force-send umac-verbatim bank cfg
++	 * here, between ver_req and rx_ring_cfg (umac order);
++	 * the stock sender is gated off on QCA988x
++	 * (continuous_frag_desc=false).  No-op when OL is off,
++	 * in which case the stock call below behaves as before. */
++	status = ath10k_nss_ol_bank_cfg(ar);
++	if (status)
++		return status;
++
+ 	status = ath10k_htt_send_frag_desc_bank_cfg(htt);
+ 	if (status)
+ 		return status;
+--- a/drivers/net/wireless/ath/ath10k/htt_rx.c
++++ b/drivers/net/wireless/ath/ath10k/htt_rx.c
+@@ -16,6 +16,7 @@
+ #include "debug.h"
+ #include "trace.h"
+ #include "mac.h"
++#include "nss_ol.h"
+ 
+ #include <linux/log2.h>
+ #include <linux/bitfield.h>
+@@ -221,6 +222,14 @@
+ {
+ 	int ret, num_deficit, num_to_fill;
+ 
++	/* NSS OL: birth (ring must stay empty until HTT_INIT) and
++	 * quiesced (NSS owns alloc_idx) both forbid host refill.
++	 * This also stops the refill-retry timer from re-arming,
++	 * since arming only happens below. */
++	if (ath10k_nss_ol_birth(htt->ar) ||
++	    ath10k_nss_ol_quiesced(htt->ar))
++		return;
++
+ 	/* Refilling the whole RX ring buffer proves to be a bad idea. The
+ 	 * reason is RX may take up significant amount of CPU cycles and starve
+ 	 * other tasks, e.g. TX on an ethernet device while acting as a bridge
+@@ -274,6 +283,12 @@
+ 	if (ar->bus_param.dev_type == ATH10K_DEV_TYPE_HL)
+ 		return 0;
+ 
++	/* NSS OL quiesced: alloc_idx belongs to NSS.  Birth is
++	 * handled by the core_start caller (and by the un-quiesce
++	 * restore path, which clears birth before refilling). */
++	if (ath10k_nss_ol_quiesced(ar))
++		return 0;
++
+ 	spin_lock_bh(&htt->rx_ring.lock);
+ 	ret = ath10k_htt_rx_ring_fill_n(htt, (htt->rx_ring.fill_level -
+ 					      htt->rx_ring.fill_cnt));
+@@ -297,6 +312,16 @@
+ 	skb_queue_purge(&htt->rx_in_ord_compl_q);
+ 	skb_queue_purge(&htt->tx_fetch_ind_q);
+ 
++	/* NSS OL handed-over/wedged: NSS firmware may still hold
++	 * the paddrs ring + alloc_idx.  Chip reset already ran
++	 * (hif_stop), but NSS is a separate core: leak the ring
++	 * instead of freeing memory it can still DMA into. */
++	if (ath10k_nss_ol_handed_over(htt->ar) ||
++	    ath10k_nss_ol_wedged(htt->ar)) {
++		ath10k_warn(htt->ar, "nss_ol: leaking HTT RX ring (NSS-owned)\n");
++		return;
++	}
++
+ 	spin_lock_bh(&htt->rx_ring.lock);
+ 	ath10k_htt_rx_ring_free(htt);
+ 	spin_unlock_bh(&htt->rx_ring.lock);

@@ -1,0 +1,55 @@
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.c
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c
+@@ -1046,6 +1046,12 @@
+ 	if (ret)
+ 		goto err_unregister;
+ 	radio->init_sent = true;
++	/* umac paces handover msgs ~100ms apart (busy wait);
++	 * order unchanged: this fw state gate requires
++	 * INIT -> POST_RECV -> HTT -> TX (POST_RECV last
++	 * as in umac would be rejected).  Timing only. */
++	mdelay(100);
++	ath10k_info(ar, "nss_ol timing gap after INIT mdelay100 done\n");
+ 
+ 	/* POST_RECV: payload all zero, len = init_msg (umac).
+ 	 * Point of no return: mark handed-over before issuing it,
+@@ -1058,6 +1064,9 @@
+ 				      sizeof(msg->msg.initmsg));
+ 	if (ret)
+ 		goto err_stop_reset;
++	/* timing only: umac ~100ms pacing, see INIT gap */
++	mdelay(100);
++	ath10k_info(ar, "nss_ol timing gap after POST_RECV mdelay100 done\n");
+ 
+ 	memset(msg, 0, sizeof(*msg));
+ 	msg->msg.httinitmsg.radio_id = radio->radio_id;
+@@ -1076,6 +1085,9 @@
+ 				      sizeof(msg->msg.httinitmsg));
+ 	if (ret)
+ 		goto err_stop_reset;
++	/* timing only: umac ~100ms pacing, see INIT gap */
++	mdelay(100);
++	ath10k_info(ar, "nss_ol timing gap after HTT_INIT mdelay100 done\n");
+ 
+ 	memset(msg, 0, sizeof(*msg));
+ 	/* radio_id and tx_desc_array stay 0: stock umac behaviour */
+@@ -1094,6 +1106,9 @@
+ 				      sizeof(msg->msg.pdevtxinitmsg));
+ 	if (ret)
+ 		goto err_stop_reset;
++	/* timing only: umac ~100ms pacing, see INIT gap */
++	mdelay(100);
++	ath10k_info(ar, "nss_ol timing gap after TX_INIT mdelay100 done\n");
+ 
+ 	memset(msg, 0, sizeof(*msg));
+ 	msg->msg.peer_freelist_append.addr = (u32)radio->peer_pool_paddr;
+@@ -1104,6 +1119,9 @@
+ 				      sizeof(msg->msg.peer_freelist_append));
+ 	if (ret)
+ 		goto err_stop_reset;
++	/* timing only: umac ~100ms pacing, see INIT gap */
++	mdelay(100);
++	ath10k_info(ar, "nss_ol timing gap after PEER_FREELIST mdelay100 done\n");
+ 
+ 	memset(msg, 0, sizeof(*msg));
+ 	msg->msg.rx_reorder_array_freelist_append.addr =

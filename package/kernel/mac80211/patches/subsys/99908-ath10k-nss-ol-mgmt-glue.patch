@@ -1,0 +1,345 @@
+Subject: [PATCH 0008] ath10k: NSS OL MGMT_SEND glue (default off)
+
+desc_id slot table 0..31 (NSS fw rejects >31), HTC+HTT cmd
+64B array verbatim umac, EMSG/ACK event handling, completion
+translation.  Third key nss_ol_mgmt=0 default.  Also resolve
+event radio by ifnum and register non-NULL netdev: nss-drv
+wifi handler drops events for NULL netdev and passes it, not
+app_data, to the callback.  DRAFT: not hardware validated.
+---
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.h
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.h
+@@ -64,6 +64,11 @@
+ void ath10k_nss_ol_vap_delete(struct ath10k *ar, struct ath10k_vif *arvif);
+ int ath10k_nss_ol_vap_xmit(struct ath10k_vif *arvif, struct sk_buff *skb);
+ bool ath10k_nss_ol_vif_active(struct ath10k_vif *arvif);
++/* MGMT_SEND reroute (stage7): radio handed over + nss_ol_mgmt=1. */
++bool ath10k_nss_ol_mgmt_enabled(struct ath10k *ar);
++int ath10k_nss_ol_mgmt_tx(struct ath10k *ar, u8 vdev_id, u16 msdu_id,
++			  const void *htt_cmd, unsigned int cmd_len);
++bool ath10k_nss_ol_mgmt_compl(struct ath10k *ar, u32 desc_id, u16 *msdu_id);
+ 
+ /* Birth suppression active: no host RX refill, CE5 pre-post cap. */
+ static inline bool ath10k_nss_ol_birth(struct ath10k *ar)
+@@ -135,6 +140,21 @@
+ {
+ 	return false;
+ }
++static inline bool ath10k_nss_ol_mgmt_enabled(struct ath10k *ar)
++{
++	return false;
++}
++static inline int ath10k_nss_ol_mgmt_tx(struct ath10k *ar, u8 vdev_id,
++					u16 msdu_id, const void *htt_cmd,
++					unsigned int cmd_len)
++{
++	return -EOPNOTSUPP;
++}
++static inline bool ath10k_nss_ol_mgmt_compl(struct ath10k *ar, u32 desc_id,
++					    u16 *msdu_id)
++{
++	return false;
++}
+ static inline bool ath10k_nss_ol_birth(struct ath10k *ar)
+ {
+ 	return false;
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.c
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c
+@@ -29,6 +29,9 @@
+ 
+ #include "core.h"
+ #include "ce.h"
++#include "txrx.h"
++#include "mac.h"
++#include "htc.h"
+ #include "nss_ol.h"
+ 
+ #include <nss_api_if.h>
+@@ -75,6 +78,15 @@
+ MODULE_PARM_DESC(nss_ol_radio_mask,
+ 		 "Bitmask of radios (by probe order) allowed to offload");
+ 
++/* Third key, MGMT_SEND reroute only.  Default 0 keeps the stage5
++ * TX gate dropping management frames after the Q point (R1
++ * zero-traffic); set to 1 only for the T5 single-client step,
++ * on top of enable+stage>=3+allow_realring. */
++static int ath10k_nss_ol_mgmt;
++module_param_named(nss_ol_mgmt, ath10k_nss_ol_mgmt, int, 0444);
++MODULE_PARM_DESC(nss_ol_mgmt,
++		 "Reroute HTT mgmt TX via NSS MGMT_SEND after handover (default 0)");
++
+ enum ath10k_nss_ol_state {
+ 	ATH10K_NSS_OL_CLAIMED,	/* probe-order slot held, radio not started */
+ 	ATH10K_NSS_OL_BEGUN,	/* operational start, pools allocated */
+@@ -111,6 +123,22 @@
+ 	atomic64_t exc_drop;
+ 	atomic64_t special_drop;
+ 	atomic64_t tx_gated_drop;
++	/* MGMT_SEND pending table.  NSS firmware rejects desc_id
++	 * > 31 (32-entry table, fw 0x1835c), so ath10k msdu_ids
++	 * cannot be used directly: slot index is the desc_id sent
++	 * to NSS and echoed in the HTT mgmt completion, msdu_id
++	 * is what ath10k_txrx_tx_unref() looks up.  Exactly one
++	 * of {NSS EMSG event, HTT completion} claims a slot. */
++	spinlock_t mgmt_lock;
++	struct {
++		bool busy;
++		u16 msdu_id;
++	} mgmt_slots[32];
++	atomic64_t mgmt_sent;
++	atomic64_t mgmt_ack;
++	atomic64_t mgmt_emsg;
++	atomic64_t mgmt_compl;
++	atomic64_t mgmt_drop;
+ };
+ 
+ struct ath10k_nss_ol_vap {
+@@ -156,6 +184,87 @@
+ 	       ar->state == ATH10K_STATE_RESTARTED;
+ }
+ 
++/* nss-drv wifi handler passes the registered netdev, not the
++ * cmn app_data, to the event callback (nss_wifi.c
++ * nss_wifi_handler), so resolve the radio from the interface
++ * number instead of trusting app_data. */
++static struct ath10k_nss_ol_radio *
++ath10k_nss_ol_find_ifnum(u32 ifnum)
++{
++	struct ath10k_nss_ol_radio *radio = NULL;
++	int i;
++
++	mutex_lock(&ath10k_nss_ol_lock);
++	for (i = 0; i < ARRAY_SIZE(ath10k_nss_ol_radios); i++)
++		if (ath10k_nss_ol_radios[i] &&
++		    ath10k_nss_ol_radios[i]->radio_ifnum == ifnum)
++			radio = ath10k_nss_ol_radios[i];
++	mutex_unlock(&ath10k_nss_ol_lock);
++	return radio;
++}
++
++bool ath10k_nss_ol_mgmt_enabled(struct ath10k *ar)
++{
++	struct ath10k_nss_ol_radio *radio;
++
++	if (!ath10k_nss_ol_mgmt)
++		return false;
++	radio = ath10k_nss_ol_find(ar);
++	return radio && radio->state == ATH10K_NSS_OL_HANDED && radio->ctx;
++}
++
++/* Claim a pending slot; returns desc_id 0..31 or -EBUSY. */
++static int ath10k_nss_ol_mgmt_slot_alloc(struct ath10k_nss_ol_radio *radio,
++					 u16 msdu_id)
++{
++	int i;
++
++	spin_lock_bh(&radio->mgmt_lock);
++	for (i = 0; i < ARRAY_SIZE(radio->mgmt_slots); i++) {
++		if (!radio->mgmt_slots[i].busy) {
++			radio->mgmt_slots[i].busy = true;
++			radio->mgmt_slots[i].msdu_id = msdu_id;
++			spin_unlock_bh(&radio->mgmt_lock);
++			return i;
++		}
++	}
++	spin_unlock_bh(&radio->mgmt_lock);
++	return -EBUSY;
++}
++
++static bool ath10k_nss_ol_mgmt_slot_claim(struct ath10k_nss_ol_radio *radio,
++					  u32 desc_id, u16 *msdu_id)
++{
++	bool claimed = false;
++
++	if (desc_id >= ARRAY_SIZE(radio->mgmt_slots))
++		return false;
++	spin_lock_bh(&radio->mgmt_lock);
++	if (radio->mgmt_slots[desc_id].busy) {
++		*msdu_id = radio->mgmt_slots[desc_id].msdu_id;
++		radio->mgmt_slots[desc_id].busy = false;
++		claimed = true;
++	}
++	spin_unlock_bh(&radio->mgmt_lock);
++	return claimed;
++}
++
++/* HTT mgmt completion path: translate NSS desc_id to msdu_id.
++ * Returns false when the slot was already claimed by the NSS
++ * EMSG event (caller must drop the completion, not unref an
++ * unrelated msdu that happens to share the numeric id). */
++bool ath10k_nss_ol_mgmt_compl(struct ath10k *ar, u32 desc_id, u16 *msdu_id)
++{
++	struct ath10k_nss_ol_radio *radio = ath10k_nss_ol_find(ar);
++
++	if (!radio || !ath10k_nss_ol_mgmt_enabled(ar))
++		return false;
++	if (!ath10k_nss_ol_mgmt_slot_claim(radio, desc_id, msdu_id))
++		return false;
++	atomic64_inc(&radio->mgmt_compl);
++	return true;
++}
++
+ /* ---- callbacks ---------------------------------------------------- */
+ 
+ static void ath10k_nss_ol_ce_cb(struct net_device *netdev,
+@@ -179,13 +288,44 @@
+ 
+ static void ath10k_nss_ol_event_cb(void *app_data, struct nss_wifi_msg *msg)
+ {
+-	struct ath10k_nss_ol_radio *radio = app_data;
++	struct ath10k_nss_ol_radio *radio =
++		ath10k_nss_ol_find_ifnum(msg->cm.interface);
+ 
+ 	if (!radio)
+ 		return;
+ 	/* NOTIFY is asynchronous (stats etc.), never an ACK. */
+ 	if (msg->cm.response == NSS_CMN_RESPONSE_NOTIFY)
+ 		return;
++	/* MGMT_SEND completion is asynchronous and must not be
++	 * mistaken for a synchronous-ACK reply.  umac semantics
++	 * (osif_nss_ol_event_receive): ACK = NSS accepted the CE
++	 * payload, descriptor stays pending until the HTT mgmt
++	 * completion returns via CE; EMSG = NSS refused it, free
++	 * the descriptor now with a discard status. */
++	if (msg->cm.type == NSS_WIFI_MGMT_SEND_MSG) {
++		u16 msdu_id;
++
++		if (msg->cm.response == NSS_CMN_RESPONSE_ACK) {
++			atomic64_inc(&radio->mgmt_ack);
++			return;
++		}
++		atomic64_inc(&radio->mgmt_emsg);
++		if (ath10k_nss_ol_mgmt_slot_claim(radio,
++						  msg->msg.mgmtmsg.desc_id,
++						  &msdu_id)) {
++			struct htt_tx_done tx_done = {
++				.msdu_id = msdu_id,
++				.status = HTT_TX_COMPL_STATE_DISCARD,
++			};
++
++			if (!ath10k_txrx_tx_unref(&radio->ar->htt, &tx_done)) {
++				spin_lock_bh(&radio->ar->htt.tx_lock);
++				ath10k_htt_tx_mgmt_dec_pending(&radio->ar->htt);
++				spin_unlock_bh(&radio->ar->htt.tx_lock);
++			}
++		}
++		return;
++	}
+ 	if (msg->cm.type != radio->ack_type) {
+ 		ath10k_warn(radio->ar,
+ 			    "nss_ol stray event type=%u response=%u error=%u (waiting %u)\n",
+@@ -462,6 +602,7 @@
+ 	radio->stage = ath10k_nss_ol_stage;
+ 	radio->state = ATH10K_NSS_OL_CLAIMED;
+ 	init_completion(&radio->ack_done);
++	spin_lock_init(&radio->mgmt_lock);
+ 	ath10k_nss_ol_radios[radio_id] = radio;
+ 	mutex_unlock(&ath10k_nss_ol_lock);
+ 	ath10k_info(ar, "nss_ol claimed radio_id=%u stage=%d mask=%x\n",
+@@ -849,7 +990,14 @@
+ 					  ath10k_nss_ol_ce_cb,
+ 					  ath10k_nss_ol_ext_cb,
+ 					  ath10k_nss_ol_event_cb,
+-					  NULL, 0);
++					  /* nss_wifi_handler drops events when
++					   * the registered netdev is NULL and
++					   * passes it (not app_data) to the
++					   * callback; our callbacks ignore it
++					   * and resolve the radio by ifnum.
++					   * umac registers the real osif netdev;
++					   * no vif exists yet at the Q point. */
++					  (struct net_device *)radio, 0);
+ 	if (!radio->ctx) {
+ 		ret = -EIO;
+ 		goto err_unquiesce;
+@@ -1226,6 +1374,90 @@
+ 	kfree(vap);
+ }
+ 
++/* Reroute one HTT mgmt TX command through NSS MGMT_SEND.
++ * @htt_cmd is the 56-byte struct htt_cmd ath10k_htt_mgmt_tx()
++ * built (hdr + mgmt_tx desc, frame body referenced by
++ * msdu_paddr, first 32 frame bytes inline in hdr[]).  The CE
++ * payload NSS writes to CE4 is HTC header + that command,
++ * 64 bytes total, exactly what umac hands CE_send_single()
++ * and copies into mgmtmsg.array (desc nbuf is a fixed 56 B;
++ * the 128 B array limit therefore never depends on the
++ * management frame length).  HTC seq/flags are zero, umac
++ * verbatim; no HTC credit is consumed on this path.
++ * On success the msdu stays pending: completion arrives as
++ * HTT MGMT_TX_COMPLETION via CE, or as an NSS EMSG event.
++ * On failure the caller keeps ownership and must unmap/free
++ * the msdu_id as in the normal error path. */
++int ath10k_nss_ol_mgmt_tx(struct ath10k *ar, u8 vdev_id, u16 msdu_id,
++			  const void *htt_cmd, unsigned int cmd_len)
++{
++	struct ath10k_nss_ol_radio *radio = ath10k_nss_ol_find(ar);
++	struct ath10k_vif *arvif;
++	struct nss_wifi_msg *msg;
++	u8 *array;
++	int desc_id;
++	int ret;
++
++	if (!radio || !ath10k_nss_ol_mgmt_enabled(ar))
++		return -ENODEV;
++	/* Only vifs that completed wifi_vdev CONFIGURE may use
++	 * the NSS path; anything else on a handed-over radio
++	 * (monitor, second AP without CONFIGURE) has no CE4
++	 * fallback and must drop rather than corrupt the ring. */
++	arvif = ath10k_get_arvif(ar, vdev_id);
++	if (!arvif || !ath10k_nss_ol_vif_active(arvif)) {
++		atomic64_inc(&radio->mgmt_drop);
++		return -ENODEV;
++	}
++	if (cmd_len + sizeof(struct ath10k_htc_hdr) > NSS_WIFI_MGMT_DATA_LEN)
++		return -EMSGSIZE;
++
++	desc_id = ath10k_nss_ol_mgmt_slot_alloc(radio, msdu_id);
++	if (desc_id < 0) {
++		atomic64_inc(&radio->mgmt_drop);
++		return desc_id;
++	}
++
++	msg = kzalloc(sizeof(*msg), GFP_ATOMIC);
++	if (!msg) {
++		u16 unused;
++
++		ath10k_nss_ol_mgmt_slot_claim(radio, desc_id, &unused);
++		return -ENOMEM;
++	}
++
++	array = msg->msg.mgmtmsg.array;
++	array[0] = ar->htt.eid;
++	array[1] = 0; /* HTC flags, umac verbatim */
++	array[2] = (cmd_len + sizeof(struct ath10k_htc_hdr)) & 0xff;
++	array[3] = (cmd_len + sizeof(struct ath10k_htc_hdr)) >> 8;
++	/* array[4..7]: HTC seq/pad, zero (kzalloc), umac verbatim */
++	memcpy(array + sizeof(struct ath10k_htc_hdr), htt_cmd, cmd_len);
++	/* desc_id inside the HTT command must be the NSS slot id:
++	 * the radio firmware echoes it in MGMT_TX_COMPLETION.
++	 * Offset: cmd hdr(1) + pad(3) + msdu_paddr(4). */
++	*(u32 *)(array + sizeof(struct ath10k_htc_hdr) + 8) =
++		__cpu_to_le32(desc_id);
++
++	msg->msg.mgmtmsg.desc_id = desc_id;
++	msg->msg.mgmtmsg.len = cmd_len + sizeof(struct ath10k_htc_hdr);
++	nss_cmn_msg_init(&msg->cm, radio->radio_ifnum,
++			 NSS_WIFI_MGMT_SEND_MSG,
++			 sizeof(struct nss_wifi_mgmtsend_msg),
++			 ath10k_nss_ol_event_cb, radio);
++	ret = nss_wifi_tx_msg(radio->ctx, msg);
++	kfree(msg);
++	if (ret != NSS_TX_SUCCESS) {
++		u16 unused;
++
++		ath10k_nss_ol_mgmt_slot_claim(radio, desc_id, &unused);
++		atomic64_inc(&radio->mgmt_drop);
++		return -EIO;
++	}
++	atomic64_inc(&radio->mgmt_sent);
++	return 0;
++}
++
+ bool ath10k_nss_ol_vif_active(struct ath10k_vif *arvif)
+ {
+ 	return arvif && arvif->nss_ol_vap;

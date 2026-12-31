@@ -1,0 +1,137 @@
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.c
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c
+@@ -211,6 +211,26 @@
+ 		   int, 0444);
+ MODULE_PARM_DESC(nss_ol_pair_synth,
+ 		 "census + known-MAC control + group-key SEC_IND pair discriminator + pinned synth (default 0)");
++
++/* repro (99935): pair shot peer/VAP passed while the
++ * SEC probe delayed ~3s before wait_for_peer_created;
++ * peer_map arrived readable ~1s in.  Pure-delay repro:
++ * msleep before the stock wait, no SEC/group-key/pmap
++ * activity.  Separately, hostapd startup hw_scan
++ * failed -22 on the handed radio and netifd tore the
++ * VAP down ~0.3s after vap-up (vap_delete/deinit
++ * wedged), so soak/client never had a live AP:
++ * scan-fake completes hw_scan empty when handed. */
++static int ath10k_nss_ol_peer_wait_ms;
++module_param_named(nss_ol_peer_wait_ms,
++		   ath10k_nss_ol_peer_wait_ms, int, 0444);
++MODULE_PARM_DESC(nss_ol_peer_wait_ms,
++		 "repro: msleep this long before AP self peer wait on handed radio (default 0)");
++static int ath10k_nss_ol_scan_fake;
++module_param_named(nss_ol_scan_fake, ath10k_nss_ol_scan_fake,
++		   int, 0444);
++MODULE_PARM_DESC(nss_ol_scan_fake,
++		 "repro: fake-complete hw_scan empty on handed radio (default 0)");
+ 
+ bool ath10k_nss_ol_birth_htt(struct ath10k *ar)
+ {
+@@ -394,6 +414,23 @@
+ 		radio->state == ATH10K_NSS_OL_HANDED && radio->ctx;
+ }
+ 
++int ath10k_nss_ol_peer_wait_ms_val(struct ath10k *ar)
++{
++	struct ath10k_nss_ol_radio *radio = ath10k_nss_ol_find(ar);
++
++	if (!radio || radio->state != ATH10K_NSS_OL_HANDED)
++		return 0;
++	return ath10k_nss_ol_peer_wait_ms;
++}
++
++bool ath10k_nss_ol_scan_fake_enabled(struct ath10k *ar)
++{
++	struct ath10k_nss_ol_radio *radio = ath10k_nss_ol_find(ar);
++
++	return ath10k_nss_ol_scan_fake && radio &&
++		radio->state == ATH10K_NSS_OL_HANDED && radio->ctx;
++}
++
+ void ath10k_nss_ol_pmap_unmap_state(struct ath10k *ar,
+ 				    int *count, int *last)
+ {
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.h
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.h
+@@ -79,6 +79,9 @@
+ 				       int self_id, int bcast_id,
+ 				       const u8 *addr);
+ bool ath10k_nss_ol_pair_enabled(struct ath10k *ar);
++/* repro (99935): pure peer-wait delay + hw_scan fake. */
++int ath10k_nss_ol_peer_wait_ms_val(struct ath10k *ar);
++bool ath10k_nss_ol_scan_fake_enabled(struct ath10k *ar);
+ void ath10k_nss_ol_pair_sec_state(struct ath10k *ar,
+ 				  int *count, int *last, int *flags);
+ int ath10k_nss_ol_vap_xmit(struct ath10k_vif *arvif, struct sk_buff *skb);
+@@ -194,6 +197,15 @@
+ 	return false;
+ }
+ 
++static inline int ath10k_nss_ol_peer_wait_ms_val(struct ath10k *ar)
++{
++	return 0;
++}
++static inline bool ath10k_nss_ol_scan_fake_enabled(struct ath10k *ar)
++{
++	return false;
++}
++
+ static inline void
+ ath10k_nss_ol_pair_sec_state(struct ath10k *ar,
+ 			     int *count, int *last, int *flags)
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -912,6 +912,22 @@
+ 		}
+ 	}
+ 
++	/* repro (99935): pure delay before AP self peer wait
++	 * on handed radio; no SEC/group-key activity. */
++	if (vif && !sta && vdev_id == 0) {
++		int wait_ms = ath10k_nss_ol_peer_wait_ms_val(ar);
++
++		if (wait_ms > 0) {
++			ath10k_info(ar,
++				    "nss_ol repro peer-wait msleep %dms before wait_for_peer_created vdev=%u addr=%pM\n",
++				    wait_ms, vdev_id, addr);
++			msleep(wait_ms);
++			ath10k_info(ar,
++				    "nss_ol repro peer-wait done vdev=%u\n",
++				    vdev_id);
++		}
++	}
++
+ 	ret = ath10k_wait_for_peer_created(ar, vdev_id, addr);
+ 	if (ret) {
+ 		ath10k_warn(ar, "failed to wait for created wmi peer %pM on vdev %i: %i\n",
+@@ -6928,6 +6944,20 @@
+ 	int i;
+ 	u32 scan_timeout;
+ 
++	/* repro (99935): handed radio cannot hw_scan (-22
++	 * tore the VAP down in pair shot); fake-complete
++	 * empty so hostapd keeps the AP.  scan_completed
++	 * only sets a bit + queues scan_work, safe inline. */
++	if (ath10k_nss_ol_scan_fake_enabled(ar)) {
++		struct cfg80211_scan_info info = { .aborted = false };
++
++		ath10k_info(ar,
++			    "nss_ol repro scan-fake hw_scan fake-complete empty vdev=%u\n",
++			    arvif->vdev_id);
++		ieee80211_scan_completed(hw, &info);
++		return 0;
++	}
++
+ 	mutex_lock(&ar->conf_mutex);
+ 
+ 	if (ath10k_mac_tdls_vif_stations_count(hw, vif) > 0) {
+@@ -7032,6 +7062,9 @@
+ 				  struct ieee80211_vif *vif)
+ {
+ 	struct ath10k *ar = hw->priv;
++
++	if (ath10k_nss_ol_scan_fake_enabled(ar))
++		return;
+ 
+ 	mutex_lock(&ar->conf_mutex);
+ 	ath10k_scan_abort(ar);

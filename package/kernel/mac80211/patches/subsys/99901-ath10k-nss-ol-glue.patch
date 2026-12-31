@@ -1,0 +1,778 @@
+Subject: [PATCH 1/3] ath10k: add NSS OL glue skeleton (default off)
+
+New nss_ol.c/h in ath10k_core, Kconfig ATH10K_NSS_OL default n,
+module params nss_ol_enable=0 / nss_ol_stage=0.  Stage 1 sends
+HTT FRAG_DESC_BANK_CFG with umac-verbatim parameters; stage>=2
+real-ring sequence is present but refused until CE/HTT quiesce
+exists.  DRAFT: not hardware validated.
+---
+--- a/drivers/net/wireless/ath/ath10k/Kconfig
++++ b/drivers/net/wireless/ath/ath10k/Kconfig
+@@ -57,6 +57,15 @@
+ 	  This module adds support for integrated WCN3990 chip connected
+ 	  to system NOC(SNOC).
+ 
++config ATH10K_NSS_OL
++	bool "ath10k NSS wifi_vdev OL offload glue (EXPERIMENTAL)"
++	depends on ATH10K && MAC80211_NSS_SUPPORT
++	default n
++	help
++	  Glue for handing the HTT/CE rings to NSS firmware
++	  (wifi_vdev offload) on IPQ806x/QCA9882.  Runtime switch
++	  nss_ol_enable defaults to 0.  Test units only.
++
+ config ATH10K_DEBUG
+ 	bool "Atheros ath10k debugging"
+ 	depends on ATH10K
+--- a/drivers/net/wireless/ath/ath10k/Makefile
++++ b/drivers/net/wireless/ath/ath10k/Makefile
+@@ -24,6 +24,7 @@
+ ath10k_core-$(CONFIG_PM) += wow.o
+ ath10k_core-$(CONFIG_DEV_COREDUMP) += coredump.o
+ ath10k_core-$(CPTCFG_ATH10K_CE) += ce.o
++ath10k_core-$(CPTCFG_ATH10K_NSS_OL) += nss_ol.o
+ 
+ obj-$(CPTCFG_ATH10K_PCI) += ath10k_pci.o
+ ath10k_pci-y += pci.o
+--- a/drivers/net/wireless/ath/ath10k/core.h
++++ b/drivers/net/wireless/ath/ath10k/core.h
+@@ -592,6 +592,9 @@
+ 
+ 	bool is_started;
+ 	bool is_up;
++#ifdef CPTCFG_ATH10K_NSS_OL
++	void *nss_ol_vap;
++#endif
+ 	bool spectral_enabled;
+ 	bool ps;
+ 	u32 aid;
+--- /dev/null
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.h
+@@ -0,0 +1,68 @@
++/* SPDX-License-Identifier: ISC */
++/*
++ * ath10k NSS OL (wifi_vdev offload) glue - DRAFT, not hw validated.
++ *
++ * Modelled on QSDK umac osif_nss_ol_* (R7800 wave-2 reverse
++ * engineering) + NSS firmware state machine measured with shadow
++ * probe (INIT -> POST_RECV -> HTT_INIT -> TX_INIT -> freelists).
++ * Default disabled: module param nss_ol_enable=0, and the whole
++ * file is only built with CPTCFG_ATH10K_NSS_OL.
++ *
++ * Stage gating (nss_ol_stage, only read at radio start):
++ *   0 = off (current virt_if redirect datapath, byte-identical)
++ *   1 = bank-cfg probe only: allocate pmap/frag pools and send
++ *       HTT FRAG_DESC_BANK_CFG (type 6) to the radio firmware,
++ *       host datapath unchanged, no NSS ring handover
++ *   2 = real-ring handover: register wifi_if, INIT/POST_RECV/
++ *       HTT_INIT/TX_INIT/freelists with the live CE4/CE5 + HTT
++ *       RX ring; host must stop touching those rings (see .c)
++ *   3 = stage 2 + wifi_vdev datapath (exception/special/xmit)
++ */
++#ifndef _ATH10K_NSS_OL_H_
++#define _ATH10K_NSS_OL_H_
++
++#include <linux/types.h>
++
++struct ath10k;
++struct ath10k_vif;
++struct ieee80211_vif;
++struct sk_buff;
++
++#ifdef CPTCFG_ATH10K_NSS_OL
++int ath10k_nss_ol_radio_init(struct ath10k *ar);
++void ath10k_nss_ol_radio_deinit(struct ath10k *ar);
++int ath10k_nss_ol_vap_create(struct ath10k *ar, struct ath10k_vif *arvif,
++			     struct ieee80211_vif *vif);
++void ath10k_nss_ol_vap_delete(struct ath10k *ar, struct ath10k_vif *arvif);
++int ath10k_nss_ol_vap_xmit(struct ath10k_vif *arvif, struct sk_buff *skb);
++bool ath10k_nss_ol_vif_active(struct ath10k_vif *arvif);
++#else
++static inline int ath10k_nss_ol_radio_init(struct ath10k *ar)
++{
++	return 0;
++}
++static inline void ath10k_nss_ol_radio_deinit(struct ath10k *ar)
++{
++}
++static inline int ath10k_nss_ol_vap_create(struct ath10k *ar,
++					   struct ath10k_vif *arvif,
++					   struct ieee80211_vif *vif)
++{
++	return 0;
++}
++static inline void ath10k_nss_ol_vap_delete(struct ath10k *ar,
++					    struct ath10k_vif *arvif)
++{
++}
++static inline int ath10k_nss_ol_vap_xmit(struct ath10k_vif *arvif,
++					 struct sk_buff *skb)
++{
++	return -EOPNOTSUPP;
++}
++static inline bool ath10k_nss_ol_vif_active(struct ath10k_vif *arvif)
++{
++	return false;
++}
++#endif /* CPTCFG_ATH10K_NSS_OL */
++
++#endif /* _ATH10K_NSS_OL_H_ */
+--- /dev/null
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c
+@@ -0,0 +1,656 @@
++/* SPDX-License-Identifier: ISC */
++/*
++ * ath10k NSS OL glue - DRAFT, not hardware validated, default off.
++ * See nss_ol.h for stage definitions.  Numeric constants follow
++ * QSDK umac (M520 stock / R7800) reverse engineering:
++ *  - pmap/q_state: 4916 B, 530 peers x 8 TIDs
++ *  - frag/ext desc: 20 B each on QCA9882 (target_type=10 class),
++ *    pool = max_num_pending_tx (1424)
++ *  - HTT TX desc pool: stride 24, base_vaddr = pool+8,
++ *    base_paddr = pool base (asymmetric, stock behaviour)
++ *  - peer freelist 256K/175000/67, rra freelist 64K/35400/67
++ * NSS message order follows the NSS firmware state machine, NOT
++ * umac order: INIT -> POST_RECV -> HTT_INIT -> TX_INIT ->
++ * PEER_FREELIST -> RRA_FREELIST.
++ */
++#include <linux/module.h>
++#include <linux/pci.h>
++#include <linux/slab.h>
++#include <linux/completion.h>
++#include <linux/etherdevice.h>
++#include <linux/dma-mapping.h>
++
++#include "core.h"
++#include "ce.h"
++#include "nss_ol.h"
++
++#include <nss_api_if.h>
++
++#define ATH10K_NSS_OL_PMAP_SIZE		4916
++#define ATH10K_NSS_OL_PMAP_PEERS	530
++#define ATH10K_NSS_OL_PMAP_TIDS		8
++#define ATH10K_NSS_OL_FRAG_DESC_SIZE	20
++#define ATH10K_NSS_OL_TX_DESC_STRIDE	24
++#define ATH10K_NSS_OL_TARGET_TYPE	10 /* Cascade; 9882 has no own type */
++#define ATH10K_NSS_OL_PEER_POOL_SIZE	(256 * 1024)
++#define ATH10K_NSS_OL_PEER_POOL_LEN	175000
++#define ATH10K_NSS_OL_RRA_POOL_SIZE	(64 * 1024)
++#define ATH10K_NSS_OL_RRA_POOL_LEN	35400
++#define ATH10K_NSS_OL_FREELIST_NUM	67
++
++static int ath10k_nss_ol_enable;
++module_param_named(nss_ol_enable, ath10k_nss_ol_enable, int, 0444);
++MODULE_PARM_DESC(nss_ol_enable,
++		 "NSS wifi_vdev OL glue master switch (default 0)");
++
++static int ath10k_nss_ol_stage;
++module_param_named(nss_ol_stage, ath10k_nss_ol_stage, int, 0444);
++MODULE_PARM_DESC(nss_ol_stage,
++		 "1=bank-cfg probe, 2=real-ring handover, 3=+vdev datapath");
++
++static int ath10k_nss_ol_bankcfg_qstate = 1;
++module_param_named(nss_ol_bankcfg_qstate, ath10k_nss_ol_bankcfg_qstate,
++		   int, 0444);
++MODULE_PARM_DESC(nss_ol_bankcfg_qstate,
++		 "1=umac-verbatim q_state valid, 0=bank only probe");
++
++static int ath10k_nss_ol_radio_mask = 1;
++module_param_named(nss_ol_radio_mask, ath10k_nss_ol_radio_mask, int, 0444);
++MODULE_PARM_DESC(nss_ol_radio_mask,
++		 "Bitmask of radios (by probe order) allowed to offload");
++
++struct ath10k_nss_ol_radio {
++	struct ath10k *ar;
++	struct nss_ctx_instance *ctx;
++	u32 radio_id;
++	u32 radio_ifnum;
++	int stage;
++	bool rings_handed_over;
++	/* host-allocated DMA pools shared with radio fw and/or NSS */
++	void *pmap_vaddr;
++	dma_addr_t pmap_paddr;
++	void *frag_vaddr;
++	dma_addr_t frag_paddr;
++	void *txdesc_vaddr;
++	dma_addr_t txdesc_paddr;
++	void *peer_pool_vaddr;
++	dma_addr_t peer_pool_paddr;
++	void *rra_pool_vaddr;
++	dma_addr_t rra_pool_paddr;
++	atomic64_t exc_rx;
++	atomic64_t exc_drop;
++	atomic64_t special_drop;
++};
++
++struct ath10k_nss_ol_vap {
++	struct ath10k_nss_ol_radio *radio;
++	struct net_device *netdev;
++	int ifnum;
++	struct completion cfg_done;
++	int cfg_status;
++};
++
++/* Per-radio state, indexed by probe order.  M520 has two QCA9882. */
++static struct ath10k_nss_ol_radio *ath10k_nss_ol_radios[3];
++static DEFINE_MUTEX(ath10k_nss_ol_lock);
++
++/* ---- callbacks ---------------------------------------------------- */
++
++static void ath10k_nss_ol_ce_cb(struct net_device *netdev,
++				struct sk_buff *skb,
++				struct napi_struct *napi)
++{
++	/* CE raw/exception channel. Format unverified on wave-1. */
++	dev_kfree_skb_any(skb);
++}
++
++static void ath10k_nss_ol_ext_cb(struct net_device *netdev,
++				 struct sk_buff *skb,
++				 struct napi_struct *napi)
++{
++	dev_kfree_skb_any(skb);
++}
++
++static void ath10k_nss_ol_event_cb(void *app_data, struct nss_wifi_msg *msg)
++{
++	struct ath10k_nss_ol_radio *radio = app_data;
++
++	if (radio && radio->ar)
++		ath10k_info(radio->ar,
++			    "nss_ol event type=%u response=%u error=%u\n",
++			    msg->cm.type, msg->cm.response, msg->cm.error);
++}
++
++static void ath10k_nss_ol_data_cb(struct net_device *netdev,
++				  struct sk_buff *skb,
++				  struct napi_struct *napi)
++{
++	/* Exception/slow-path packets: 4B metadata, peer_id LE u16
++	 * at +2 (0xffff invalid), then an 802.3 frame.  The frame
++	 * bypasses mac80211: no AQL/airtime, no PS buffering, no
++	 * PN check, no sta counters on this path. */
++	u16 peer_id;
++
++	if (skb->len < NSS_WIFI_VDEV_PER_PACKET_METADATA_OFFSET + ETH_HLEN) {
++		dev_kfree_skb_any(skb);
++		return;
++	}
++	peer_id = *(u16 *)(skb->data + 2);
++	skb_pull(skb, NSS_WIFI_VDEV_PER_PACKET_METADATA_OFFSET);
++	if (peer_id == 0xffff) {
++		dev_kfree_skb_any(skb);
++		return;
++	}
++	/* TODO: peer_id -> ar->peer_map[] for stats/PS accounting. */
++	skb->protocol = eth_type_trans(skb, netdev);
++	netif_receive_skb(skb);
++}
++
++static void ath10k_nss_ol_special_cb(struct net_device *netdev,
++				     struct sk_buff *skb,
++				     struct napi_struct *napi)
++{
++	/* IGMP/mesh/TX-info/MPSTA/RX-err/TX-complete/WDS/PPDU.
++	 * Dropping is only acceptable for bring-up: multicast
++	 * snooping and TX completion must be implemented before
++	 * this can carry production traffic. */
++	dev_kfree_skb_any(skb);
++}
++
++static void ath10k_nss_ol_vdev_event_cb(void *app_data,
++					struct nss_cmn_msg *msg)
++{
++}
++
++static void ath10k_nss_ol_cfg_cb(void *app_data, struct nss_cmn_msg *msg)
++{
++	struct ath10k_nss_ol_vap *vap = app_data;
++
++	vap->cfg_status = (msg->response == NSS_CMN_RESPONSE_ACK) ? 0 : -EIO;
++	complete(&vap->cfg_done);
++}
++
++/* ---- helpers ------------------------------------------------------ */
++
++static void ath10k_nss_ol_fill_ce_ring(struct nss_wifi_ce_ring_state_msg *dst,
++				       struct ath10k_ce_ring *ring)
++{
++	if (!ring)
++		return; /* single-direction CE: other half stays zero */
++	dst->nentries = ring->nentries;
++	dst->nentries_mask = ring->nentries_mask;
++	dst->sw_index = ring->sw_index;
++	dst->write_index = ring->write_index;
++	dst->hw_index = ring->hw_index;
++	dst->base_addr_CE_space = (u32)ring->base_addr_ce_space;
++	dst->base_addr_owner_space = (u32)(uintptr_t)ring->base_addr_owner_space;
++}
++
++static int ath10k_nss_ol_send(struct ath10k_nss_ol_radio *radio,
++			      struct nss_wifi_msg *msg, u32 type, u32 len)
++{
++	nss_cmn_msg_init(&msg->cm, radio->radio_ifnum, type, len,
++			 ath10k_nss_ol_event_cb, radio);
++	if (nss_wifi_tx_msg(radio->ctx, msg) != NSS_TX_SUCCESS)
++		return -EIO;
++	return 0;
++}
++
++static void ath10k_nss_ol_free_pools(struct ath10k_nss_ol_radio *radio)
++{
++	struct ath10k *ar = radio->ar;
++	int pool = ar->htt.max_num_pending_tx;
++
++	if (radio->rra_pool_vaddr)
++		dma_free_coherent(ar->dev, ATH10K_NSS_OL_RRA_POOL_SIZE,
++				  radio->rra_pool_vaddr,
++				  radio->rra_pool_paddr);
++	if (radio->peer_pool_vaddr)
++		dma_free_coherent(ar->dev, ATH10K_NSS_OL_PEER_POOL_SIZE,
++				  radio->peer_pool_vaddr,
++				  radio->peer_pool_paddr);
++	if (radio->txdesc_vaddr)
++		dma_free_coherent(ar->dev,
++				  pool * ATH10K_NSS_OL_TX_DESC_STRIDE,
++				  radio->txdesc_vaddr, radio->txdesc_paddr);
++	if (radio->frag_vaddr)
++		dma_free_coherent(ar->dev,
++				  pool * ATH10K_NSS_OL_FRAG_DESC_SIZE,
++				  radio->frag_vaddr, radio->frag_paddr);
++	if (radio->pmap_vaddr)
++		dma_free_coherent(ar->dev, ATH10K_NSS_OL_PMAP_SIZE,
++				  radio->pmap_vaddr, radio->pmap_paddr);
++}
++
++static int ath10k_nss_ol_alloc_pools(struct ath10k_nss_ol_radio *radio,
++				     bool with_freelists)
++{
++	struct ath10k *ar = radio->ar;
++	int pool = ar->htt.max_num_pending_tx;
++
++	radio->pmap_vaddr = dma_alloc_coherent(ar->dev,
++					       ATH10K_NSS_OL_PMAP_SIZE,
++					       &radio->pmap_paddr,
++					       GFP_KERNEL);
++	radio->frag_vaddr = dma_alloc_coherent(ar->dev,
++					       pool * ATH10K_NSS_OL_FRAG_DESC_SIZE,
++					       &radio->frag_paddr, GFP_KERNEL);
++	radio->txdesc_vaddr = dma_alloc_coherent(ar->dev,
++						 pool * ATH10K_NSS_OL_TX_DESC_STRIDE,
++						 &radio->txdesc_paddr,
++						 GFP_KERNEL);
++	if (!radio->pmap_vaddr || !radio->frag_vaddr || !radio->txdesc_vaddr)
++		return -ENOMEM;
++	if (!with_freelists)
++		return 0;
++	radio->peer_pool_vaddr = dma_alloc_coherent(ar->dev,
++						    ATH10K_NSS_OL_PEER_POOL_SIZE,
++						    &radio->peer_pool_paddr,
++						    GFP_KERNEL);
++	radio->rra_pool_vaddr = dma_alloc_coherent(ar->dev,
++						   ATH10K_NSS_OL_RRA_POOL_SIZE,
++						   &radio->rra_pool_paddr,
++						   GFP_KERNEL);
++	if (!radio->peer_pool_vaddr || !radio->rra_pool_vaddr)
++		return -ENOMEM;
++	return 0;
++}
++
++/*
++ * HTT FRAG_DESC_BANK_CFG (H2T type 6, 48 B) exactly as QSDK umac
++ * sends it on QCA9882 stock firmware: info=Q_STATE_VALID,
++ * num_banks=1, desc_size=20, bank0=frag pool, bank_id 0..pool-1,
++ * q_state=pmap/530/8, record word 0x1400 (umac verbatim; ath10k
++ * wave-2 code writes record_size=1/multiplier=0 instead - the
++ * two encodings differ and only the umac one is proven on 9882).
++ * Must be sent before any TX (htt.h) i.e. from htt_setup time,
++ * before vdevs exist.  There is no ACK: success only means the
++ * HTC queue accepted it.
++ */
++static int ath10k_nss_ol_send_bank_cfg(struct ath10k_nss_ol_radio *radio)
++{
++	struct ath10k *ar = radio->ar;
++	struct htt_cmd *cmd;
++	struct htt_frag_desc_bank_cfg32 *cfg;
++	struct sk_buff *skb;
++	int size, ret;
++
++	size = sizeof(cmd->hdr) + sizeof(cmd->frag_desc_bank_cfg32);
++	skb = ath10k_htc_alloc_skb(ar, size);
++	if (!skb)
++		return -ENOMEM;
++	skb_put(skb, size);
++	memset(skb->data, 0, size);
++	cmd = (struct htt_cmd *)skb->data;
++	cmd->hdr.msg_type = HTT_H2T_MSG_TYPE_FRAG_DESC_BANK_CFG;
++	cfg = &cmd->frag_desc_bank_cfg32;
++	cfg->info = ath10k_nss_ol_bankcfg_qstate ?
++		HTT_FRAG_DESC_BANK_CFG_INFO_Q_STATE_VALID : 0;
++	cfg->num_banks = 1;
++	cfg->desc_size = ATH10K_NSS_OL_FRAG_DESC_SIZE;
++	cfg->bank_base_addrs[0] = cpu_to_le32((u32)radio->frag_paddr);
++	cfg->bank_id[0].bank_min_id = 0;
++	cfg->bank_id[0].bank_max_id =
++		cpu_to_le16(ar->htt.max_num_pending_tx - 1);
++	if (ath10k_nss_ol_bankcfg_qstate) {
++		cfg->q_state.paddr = cpu_to_le32((u32)radio->pmap_paddr);
++		cfg->q_state.num_peers =
++			cpu_to_le16(ATH10K_NSS_OL_PMAP_PEERS);
++		cfg->q_state.num_tids = cpu_to_le16(ATH10K_NSS_OL_PMAP_TIDS);
++		/* umac writes 0x1400 at this dword; keep identical. */
++		*(u32 *)&cfg->q_state.record_size = cpu_to_le32(0x1400);
++	}
++
++	ret = ath10k_htc_send(&ar->htc, ar->htt.eid, skb);
++	if (ret) {
++		dev_kfree_skb_any(skb);
++		return ret;
++	}
++	ath10k_info(ar, "nss_ol bank_cfg sent frag=%pad pmap=%pad\n",
++		    &radio->frag_paddr, &radio->pmap_paddr);
++	return 0;
++}
++
++/* ---- radio lifecycle ---------------------------------------------- */
++
++int ath10k_nss_ol_radio_init(struct ath10k *ar)
++{
++	struct ath10k_nss_ol_radio *radio;
++	struct ath10k_ce *ce_priv;
++	struct nss_wifi_msg msg;
++	u32 radio_id;
++	int ret;
++
++	if (!ath10k_nss_ol_enable || ath10k_nss_ol_stage <= 0)
++		return 0;
++	if (ar->hw_params.id != QCA988X_HW_2_0_VERSION)
++		return 0; /* draft is QCA9882-only */
++
++	mutex_lock(&ath10k_nss_ol_lock);
++	for (radio_id = 0; radio_id < ARRAY_SIZE(ath10k_nss_ol_radios);
++	     radio_id++)
++		if (!ath10k_nss_ol_radios[radio_id])
++			break;
++	if (radio_id >= ARRAY_SIZE(ath10k_nss_ol_radios) ||
++	    !(ath10k_nss_ol_radio_mask & BIT(radio_id))) {
++		mutex_unlock(&ath10k_nss_ol_lock);
++		return 0;
++	}
++	radio = kzalloc(sizeof(*radio), GFP_KERNEL);
++	if (!radio) {
++		mutex_unlock(&ath10k_nss_ol_lock);
++		return -ENOMEM;
++	}
++	radio->ar = ar;
++	radio->radio_id = radio_id;
++	radio->radio_ifnum = NSS_WIFI_INTERFACE0 + radio_id;
++	radio->stage = ath10k_nss_ol_stage;
++	ath10k_nss_ol_radios[radio_id] = radio;
++	mutex_unlock(&ath10k_nss_ol_lock);
++
++	ret = ath10k_nss_ol_alloc_pools(radio, radio->stage >= 2);
++	if (ret)
++		goto err_free;
++
++	/* Stage 1 stops here: tell the radio fw where frag/pmap
++	 * live, keep the host datapath fully in charge. */
++	ret = ath10k_nss_ol_send_bank_cfg(radio);
++	if (ret || radio->stage < 2)
++		goto out;
++
++	/*
++	 * Stage >=2: real-ring handover.  Caller (core_start) has
++	 * already run htt_setup + rx refill, i.e. the rings are
++	 * live and host-owned - unlike umac, which hands over
++	 * before first use.  Before POST_RECV the host side MUST
++	 * quiesce: stop CE4/CE5 interrupts and NAPI service for
++	 * this radio, stop rx refill and HTT TX.  That quiesce is
++	 * NOT implemented in this draft; without it NSS and host
++	 * double-write CE4 src / double-consume CE5 dest /
++	 * double-refill rx_ring alloc_idx.  Refuse rather than
++	 * corrupt live rings.
++	 */
++	ath10k_warn(ar,
++		    "nss_ol stage>=2 needs CE/HTT quiesce (not in draft)\n");
++	ret = -EOPNOTSUPP;
++	goto err_free;
++
++	/* Reference sequence once quiesce exists (unreachable): */
++	radio->ctx = nss_register_wifi_if(radio->radio_ifnum,
++					  ath10k_nss_ol_ce_cb,
++					  ath10k_nss_ol_ext_cb,
++					  ath10k_nss_ol_event_cb,
++					  NULL, 0);
++	if (!radio->ctx) {
++		ret = -EIO;
++		goto err_free;
++	}
++	ce_priv = ath10k_ce_priv(ar);
++	memset(&msg, 0, sizeof(msg));
++	msg.msg.initmsg.radio_id = radio_id;
++	if (dev_is_pci(ar->dev))
++		msg.msg.initmsg.pci_mem =
++			(u32)pci_resource_start(to_pci_dev(ar->dev), 0);
++	msg.msg.initmsg.target_type = ATH10K_NSS_OL_TARGET_TYPE;
++	msg.msg.initmsg.mu_mimo_enhancement_en = 1; /* umac verbatim */
++	ath10k_nss_ol_fill_ce_ring(&msg.msg.initmsg.ce_tx_state.src_ring,
++				   ce_priv->ce_states[4].src_ring);
++	ath10k_nss_ol_fill_ce_ring(&msg.msg.initmsg.ce_tx_state.dest_ring,
++				   ce_priv->ce_states[4].dest_ring);
++	msg.msg.initmsg.ce_tx_state.ctrl_addr =
++		ce_priv->ce_states[4].ctrl_addr;
++	ath10k_nss_ol_fill_ce_ring(&msg.msg.initmsg.ce_rx_state.src_ring,
++				   ce_priv->ce_states[5].src_ring);
++	ath10k_nss_ol_fill_ce_ring(&msg.msg.initmsg.ce_rx_state.dest_ring,
++				   ce_priv->ce_states[5].dest_ring);
++	msg.msg.initmsg.ce_rx_state.ctrl_addr =
++		ce_priv->ce_states[5].ctrl_addr;
++	ret = ath10k_nss_ol_send(radio, &msg, NSS_WIFI_INIT_MSG,
++				 sizeof(msg.msg.initmsg));
++	if (ret)
++		goto err_unregister;
++
++	/* POST_RECV: payload all zero, len = init_msg (umac).  This
++	 * is the CE takeover point in NSS firmware. */
++	memset(&msg, 0, sizeof(msg));
++	ret = ath10k_nss_ol_send(radio, &msg, NSS_WIFI_POST_RECV_MSG,
++				 sizeof(msg.msg.initmsg));
++	if (ret)
++		goto err_unregister;
++
++	memset(&msg, 0, sizeof(msg));
++	msg.msg.httinitmsg.radio_id = radio_id;
++	msg.msg.httinitmsg.ringsize = ar->htt.rx_ring.size;
++	msg.msg.httinitmsg.fill_level = ar->htt.rx_ring.fill_level;
++	/* field names are right, header comments are swapped */
++	msg.msg.httinitmsg.paddrs_ringptr =
++		(u32)(uintptr_t)ar->htt.rx_ring.paddrs_ring_32;
++	msg.msg.httinitmsg.paddrs_ringpaddr =
++		(u32)ar->htt.rx_ring.base_paddr;
++	msg.msg.httinitmsg.alloc_idx_vaddr =
++		(u32)(uintptr_t)ar->htt.rx_ring.alloc_idx.vaddr;
++	msg.msg.httinitmsg.alloc_idx_paddr =
++		(u32)ar->htt.rx_ring.alloc_idx.paddr;
++	ret = ath10k_nss_ol_send(radio, &msg, NSS_WIFI_HTT_INIT_MSG,
++				 sizeof(msg.msg.httinitmsg));
++	if (ret)
++		goto err_unregister;
++
++	memset(&msg, 0, sizeof(msg));
++	/* radio_id and tx_desc_array stay 0: stock umac behaviour */
++	msg.msg.pdevtxinitmsg.desc_pool_size = ar->htt.max_num_pending_tx;
++	msg.msg.pdevtxinitmsg.wlanextdesc_addr = (u32)radio->frag_paddr;
++	msg.msg.pdevtxinitmsg.wlanextdesc_size =
++		ATH10K_NSS_OL_FRAG_DESC_SIZE;
++	msg.msg.pdevtxinitmsg.htt_tx_desc_base_vaddr =
++		(u32)(uintptr_t)radio->txdesc_vaddr + 8;
++	msg.msg.pdevtxinitmsg.htt_tx_desc_base_paddr =
++		(u32)radio->txdesc_paddr;
++	msg.msg.pdevtxinitmsg.htt_tx_desc_offset =
++		ATH10K_NSS_OL_TX_DESC_STRIDE;
++	msg.msg.pdevtxinitmsg.pmap_addr = (u32)radio->pmap_paddr;
++	ret = ath10k_nss_ol_send(radio, &msg, NSS_WIFI_TX_INIT_MSG,
++				 sizeof(msg.msg.pdevtxinitmsg));
++	if (ret)
++		goto err_unregister;
++
++	memset(&msg, 0, sizeof(msg));
++	msg.msg.peer_freelist_append.addr = (u32)radio->peer_pool_paddr;
++	msg.msg.peer_freelist_append.length = ATH10K_NSS_OL_PEER_POOL_LEN;
++	msg.msg.peer_freelist_append.num_peers = ATH10K_NSS_OL_FREELIST_NUM;
++	ret = ath10k_nss_ol_send(radio, &msg,
++				 NSS_WIFI_PEER_FREELIST_APPEND_MSG,
++				 sizeof(msg.msg.peer_freelist_append));
++	if (ret)
++		goto err_unregister;
++
++	memset(&msg, 0, sizeof(msg));
++	msg.msg.rx_reorder_array_freelist_append.addr =
++		(u32)radio->rra_pool_paddr;
++	msg.msg.rx_reorder_array_freelist_append.length =
++		ATH10K_NSS_OL_RRA_POOL_LEN;
++	msg.msg.rx_reorder_array_freelist_append.num_rra =
++		ATH10K_NSS_OL_FREELIST_NUM;
++	ret = ath10k_nss_ol_send(radio, &msg,
++				 NSS_WIFI_RX_REORDER_ARRAY_FREELIST_APPEND_MSG,
++				 sizeof(msg.msg.rx_reorder_array_freelist_append));
++	if (ret)
++		goto err_unregister;
++
++	radio->rings_handed_over = true;
++out:
++	return ret;
++err_unregister:
++	nss_unregister_wifi_if(radio->radio_ifnum);
++err_free:
++	ath10k_nss_ol_free_pools(radio);
++	mutex_lock(&ath10k_nss_ol_lock);
++	ath10k_nss_ol_radios[radio_id] = NULL;
++	mutex_unlock(&ath10k_nss_ol_lock);
++	kfree(radio);
++	return ret;
++}
++
++void ath10k_nss_ol_radio_deinit(struct ath10k *ar)
++{
++	struct ath10k_nss_ol_radio *radio = NULL;
++	struct nss_wifi_msg *msg;
++	int i;
++
++	mutex_lock(&ath10k_nss_ol_lock);
++	for (i = 0; i < ARRAY_SIZE(ath10k_nss_ol_radios); i++) {
++		if (ath10k_nss_ol_radios[i] &&
++		    ath10k_nss_ol_radios[i]->ar == ar) {
++			radio = ath10k_nss_ol_radios[i];
++			ath10k_nss_ol_radios[i] = NULL;
++			break;
++		}
++	}
++	mutex_unlock(&ath10k_nss_ol_lock);
++	if (!radio)
++		return;
++
++	msg = kzalloc(sizeof(*msg), GFP_KERNEL);
++	if (radio->ctx && msg) {
++		/* Stock order: STOP, delay, RESET, long delay.
++		 * Whether NSS really releases the rings is
++		 * unproven; reboot remains the only proven
++		 * rollback after a real handover.  Pools are
++		 * deliberately leaked if rings were handed over:
++		 * NSS fw may still hold the pointers. */
++		msg->msg.stopmsg.radio_id = radio->radio_id;
++		ath10k_nss_ol_send(radio, msg, NSS_WIFI_STOP_MSG,
++				   sizeof(msg->msg.stopmsg));
++		msleep(100);
++		memset(msg, 0, sizeof(*msg));
++		msg->msg.resetmsg.radio_id = radio->radio_id;
++		ath10k_nss_ol_send(radio, msg, NSS_WIFI_RESET_MSG,
++				   sizeof(msg->msg.resetmsg));
++		msleep(500);
++		nss_unregister_wifi_if(radio->radio_ifnum);
++	}
++	kfree(msg);
++	if (!radio->rings_handed_over)
++		ath10k_nss_ol_free_pools(radio);
++	kfree(radio);
++}
++
++/* ---- VAP lifecycle ------------------------------------------------- */
++/* Stored in arvif->nss_ol_vap (core.h, CPTCFG_ATH10K_NSS_OL). */
++
++int ath10k_nss_ol_vap_create(struct ath10k *ar, struct ath10k_vif *arvif,
++			     struct ieee80211_vif *vif)
++{
++	struct ath10k_nss_ol_radio *radio = NULL;
++	struct ath10k_nss_ol_vap *vap;
++	struct nss_wifi_vdev_msg *msg = NULL;
++	unsigned long timeout;
++	int i, ret;
++
++	if (!ath10k_nss_ol_enable || ath10k_nss_ol_stage < 3)
++		return 0;
++	if (vif->type != NL80211_IFTYPE_AP)
++		return 0; /* single AP VAP first; STA/mesh/monitor later */
++	mutex_lock(&ath10k_nss_ol_lock);
++	for (i = 0; i < ARRAY_SIZE(ath10k_nss_ol_radios); i++)
++		if (ath10k_nss_ol_radios[i] &&
++		    ath10k_nss_ol_radios[i]->ar == ar)
++			radio = ath10k_nss_ol_radios[i];
++	mutex_unlock(&ath10k_nss_ol_lock);
++	if (!radio || !radio->rings_handed_over)
++		return 0;
++
++	vap = kzalloc(sizeof(*vap), GFP_KERNEL);
++	if (!vap)
++		return -ENOMEM;
++	vap->radio = radio;
++	vap->netdev = ieee80211_vif_to_wdev(vif)->netdev;
++	init_completion(&vap->cfg_done);
++	vap->ifnum = nss_dynamic_interface_alloc_node(
++		NSS_DYNAMIC_INTERFACE_TYPE_VAP);
++	if (vap->ifnum < 0) {
++		kfree(vap);
++		return -EIO;
++	}
++	ret = nss_register_wifi_vdev_if(radio->ctx, vap->ifnum,
++					ath10k_nss_ol_data_cb,
++					ath10k_nss_ol_special_cb,
++					ath10k_nss_ol_vdev_event_cb,
++					vap->netdev, 0);
++	if (ret)
++		goto err_dealloc;
++
++	msg = kzalloc(sizeof(*msg), GFP_KERNEL);
++	if (!msg) {
++		ret = -ENOMEM;
++		goto err_unregister;
++	}
++	memcpy(msg->msg.vdev_config.mac_addr, vif->addr, ETH_ALEN);
++	msg->msg.vdev_config.radio_ifnum = radio->radio_ifnum;
++	msg->msg.vdev_config.vdev_id = arvif->vdev_id;
++	/* epid/downloadlen/hdrcache/opmode: values TBD from umac
++	 * vap_create reverse engineering; left zero in draft. */
++	nss_wifi_vdev_msg_init(msg, vap->ifnum,
++			       NSS_WIFI_VDEV_INTERFACE_CONFIGURE_MSG,
++			       sizeof(msg->msg.vdev_config),
++			       (nss_wifi_vdev_msg_callback_t *)ath10k_nss_ol_cfg_cb, vap);
++	if (nss_wifi_vdev_tx_msg(radio->ctx, msg) != NSS_TX_SUCCESS) {
++		ret = -EIO;
++		goto err_unregister;
++	}
++	timeout = wait_for_completion_timeout(&vap->cfg_done,
++					      msecs_to_jiffies(1000));
++	if (!timeout || vap->cfg_status) {
++		ret = -ETIMEDOUT;
++		goto err_unregister;
++	}
++	kfree(msg);
++	arvif->nss_ol_vap = vap;
++	/* Mutual exclusion with virt_if redirect: mac80211 skips
++	 * virt_if creation for vifs carrying this flag. */
++	vif->offload_flags |= IEEE80211_OFFLOAD_NSS_OL;
++	return 0;
++
++err_unregister:
++	kfree(msg);
++	nss_unregister_wifi_vdev_if(vap->ifnum);
++err_dealloc:
++	nss_dynamic_interface_dealloc_node(vap->ifnum,
++					   NSS_DYNAMIC_INTERFACE_TYPE_VAP);
++	kfree(vap);
++	return ret;
++}
++
++void ath10k_nss_ol_vap_delete(struct ath10k *ar, struct ath10k_vif *arvif)
++{
++	struct ath10k_nss_ol_vap *vap = arvif->nss_ol_vap;
++
++	if (!vap)
++		return;
++	arvif->nss_ol_vap = NULL;
++	nss_unregister_wifi_vdev_if(vap->ifnum);
++	nss_dynamic_interface_dealloc_node(vap->ifnum,
++					   NSS_DYNAMIC_INTERFACE_TYPE_VAP);
++	kfree(vap);
++}
++
++bool ath10k_nss_ol_vif_active(struct ath10k_vif *arvif)
++{
++	return arvif && arvif->nss_ol_vap;
++}
++
++int ath10k_nss_ol_vap_xmit(struct ath10k_vif *arvif, struct sk_buff *skb)
++{
++	struct ath10k_nss_ol_vap *vap = arvif ? arvif->nss_ol_vap : NULL;
++
++	/* Caller keeps ownership on error and must slow-path.
++	 * NOTE: this eats 802.3 frames; the mac80211 TX hijack
++	 * point that feeds it is not part of this draft. */
++	if (!vap)
++		return -ENODEV;
++	if (skb->len <= ETH_HLEN || skb_shinfo(skb)->nr_frags)
++		return -EINVAL;
++	if (nss_wifi_vdev_tx_buf(vap->radio->ctx, skb, vap->ifnum) != 0)
++		return -EBUSY;
++	return 0;
++}

@@ -1,0 +1,207 @@
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.c
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c
+@@ -27,6 +27,7 @@
+ #include <linux/delay.h>
+ #include <linux/ktime.h>
+ #include <linux/netdevice.h>
++#include <linux/workqueue.h>
+ 
+ #include "core.h"
+ #include "ce.h"
+@@ -323,6 +324,11 @@
+ 	atomic_t pair_sec_count;
+ 	int pair_last_sec_id;
+ 	int pair_last_sec_flags;
++	/* host refill (99949): periodic deposit work. */
++	struct delayed_work refill_work;
++	bool refill_armed;
++	u32 refill_expect;
++	atomic64_t refill_total;
+ };
+ 
+ struct ath10k_nss_ol_vap {
+@@ -1455,6 +1461,167 @@
+ 	return 0;
+ }
+ 
++
++/* host refill (99949): single variable vs fwidx a1
++ * (99945 fill512 u4 + 99947/99948 probes unchanged).
++ * Static NSS fw reverse (qca-nss0-retail.bin): HTT_INIT
++ * 0x15dc0 zeroes *alloc_idx (0x15e68), fill 0x15c80
++ * deposits fill_level buffers at slots 0..fill-1 and
++ * writes terminal alloc=fill; word24=fill_level,
++ * word25=RX pop count (pop 0x17760: word20 sw_rd
++ * masked advance, word25++), word20/23 sw_rd/mask.
++ * Refill wrapper 0x15f80 deposits word24-word25 via
++ * 0x15c80, called only from RX processing paths
++ * 0x1c7c0 / 0x1e2fc (plus thunk 0x15fe0); no periodic
++ * timer except alloc-fail retry inside fill itself.
++ * With 99945 MGMT_RX cleared and no data RX_IND, the
++ * RX path never runs: word25 stays 0, refill never
++ * deposits, alloc pinned at 512 (fwidx census pa_nz
++ * 512, pa_at=0, ce_total 0..510), trap at boundary.
++ * Host takeover mimics only the deposit side: every
++ * 5 s deposit 8 host buffers at alloc..alloc+7
++ * (masked), mb(), advance alloc shadow.  Buffers are
++ * leaked until reboot like NSS buffers (netbufs_ring
++ * slot overwritten, handed-over rx_free leaks ring).
++ * Ownership guard: if *alloc != expected terminal
++ * (NSS or anyone else wrote it), stop depositing and
++ * log refill-host-stop instead of fighting over the
++ * shadow.  NSS word25 is not updated by host deposit;
++ * a later NSS refill would deposit word24-word25
++ * starting at the host-advanced alloc (overwrite/
++ * leak risk, accepted for this single-variable shot).
++ */
++#define ATH10K_NSS_OL_REFILL_BATCH 8
++#define ATH10K_NSS_OL_REFILL_MS 5000
++
++static void ath10k_nss_ol_refill_work(struct work_struct *work)
++{
++	struct ath10k_nss_ol_radio *radio =
++		container_of(work, struct ath10k_nss_ol_radio,
++			     refill_work.work);
++	struct ath10k *ar = radio->ar;
++	struct sk_buff *skbs[ATH10K_NSS_OL_REFILL_BATCH];
++	dma_addr_t paddrs[ATH10K_NSS_OL_REFILL_BATCH];
++	u32 alloc_before, alloc_after;
++	int i, n = 0, overwrite = 0, nz = 0;
++
++	if (radio->state != ATH10K_NSS_OL_HANDED ||
++	    !ar->htt.rx_ring.alloc_idx.vaddr ||
++	    !ar->htt.rx_ring.paddrs_ring_32)
++		return;
++
++	for (i = 0; i < ATH10K_NSS_OL_REFILL_BATCH; i++) {
++		struct htt_rx_desc *rx_desc;
++		struct sk_buff *skb;
++		dma_addr_t paddr;
++
++		skb = dev_alloc_skb(HTT_RX_BUF_SIZE +
++				    HTT_RX_DESC_ALIGN);
++		if (!skb)
++			break;
++		if (!IS_ALIGNED((unsigned long)skb->data,
++				HTT_RX_DESC_ALIGN))
++			skb_pull(skb,
++				 PTR_ALIGN(skb->data,
++					   HTT_RX_DESC_ALIGN) -
++				 skb->data);
++		rx_desc = ath10k_htt_rx_desc_from_raw_buffer(
++				&ar->hw_params, skb->data);
++		ath10k_htt_rx_desc_get_attention(&ar->hw_params,
++						 rx_desc)->flags =
++			__cpu_to_le32(0);
++		paddr = dma_map_single(ar->dev, skb->data,
++				       skb->len + skb_tailroom(skb),
++				       DMA_FROM_DEVICE);
++		if (dma_mapping_error(ar->dev, paddr)) {
++			dev_kfree_skb_any(skb);
++			break;
++		}
++		ATH10K_SKB_RXCB(skb)->paddr = paddr;
++		skbs[n] = skb;
++		paddrs[n] = paddr;
++		n++;
++	}
++	if (!n) {
++		ath10k_info(ar, "nss_ol refill-host alloc-fail total=%lld\n",
++			    atomic64_read(&radio->refill_total));
++		schedule_delayed_work(&radio->refill_work,
++				      msecs_to_jiffies(ATH10K_NSS_OL_REFILL_MS));
++		return;
++	}
++
++	spin_lock_bh(&ar->htt.rx_ring.lock);
++	alloc_before = __le32_to_cpu(
++		READ_ONCE(*ar->htt.rx_ring.alloc_idx.vaddr));
++	if (alloc_before != radio->refill_expect) {
++		spin_unlock_bh(&ar->htt.rx_ring.lock);
++		ath10k_info(ar,
++			    "nss_ol refill-host-stop alloc=%u expect=%u total=%lld\n",
++			    alloc_before, radio->refill_expect,
++			    atomic64_read(&radio->refill_total));
++		for (i = 0; i < n; i++) {
++			dma_unmap_single(ar->dev, paddrs[i],
++					 skbs[i]->len +
++					 skb_tailroom(skbs[i]),
++					 DMA_FROM_DEVICE);
++			dev_kfree_skb_any(skbs[i]);
++		}
++		return;
++	}
++	for (i = 0; i < n; i++) {
++		u32 idx = (alloc_before + i) &
++			  ar->htt.rx_ring.size_mask;
++
++		if (ar->htt.rx_ring.paddrs_ring_32[idx])
++			overwrite++;
++		ar->htt.rx_ring.netbufs_ring[idx] = skbs[i];
++		ar->htt.rx_ring.paddrs_ring_32[idx] =
++			__cpu_to_le32(paddrs[i]);
++	}
++	alloc_after = (alloc_before + n) &
++		      ar->htt.rx_ring.size_mask;
++	/* Buffer addresses before alloc shadow, as in
++	 * __ath10k_htt_rx_ring_fill_n. */
++	mb();
++	WRITE_ONCE(*ar->htt.rx_ring.alloc_idx.vaddr,
++		   __cpu_to_le32(alloc_after));
++	radio->refill_expect = alloc_after;
++	for (i = 0; i < ar->htt.rx_ring.size; i++)
++		if (ar->htt.rx_ring.paddrs_ring_32[i])
++			nz++;
++	spin_unlock_bh(&ar->htt.rx_ring.lock);
++
++	atomic64_add(n, &radio->refill_total);
++	ath10k_info(ar,
++		    "nss_ol refill-host batch=%d alloc=%u->%u overwrite=%d pa_nz=%d total=%lld\n",
++		    n, alloc_before, alloc_after, overwrite, nz,
++		    atomic64_read(&radio->refill_total));
++	schedule_delayed_work(&radio->refill_work,
++			      msecs_to_jiffies(ATH10K_NSS_OL_REFILL_MS));
++}
++
++static void ath10k_nss_ol_refill_arm(struct ath10k *ar,
++				     struct ath10k_nss_ol_radio *radio)
++{
++	if (radio->refill_armed ||
++	    radio->state != ATH10K_NSS_OL_HANDED ||
++	    !ar->htt.rx_ring.alloc_idx.vaddr)
++		return;
++	INIT_DELAYED_WORK(&radio->refill_work,
++			  ath10k_nss_ol_refill_work);
++	radio->refill_expect = __le32_to_cpu(
++		READ_ONCE(*ar->htt.rx_ring.alloc_idx.vaddr));
++	radio->refill_armed = true;
++	ath10k_info(ar,
++		    "nss_ol refill-host-arm alloc=%u batch=%d period_ms=%d ring_size=%d\n",
++		    radio->refill_expect,
++		    ATH10K_NSS_OL_REFILL_BATCH,
++		    ATH10K_NSS_OL_REFILL_MS,
++		    ar->htt.rx_ring.size);
++	schedule_delayed_work(&radio->refill_work,
++			      msecs_to_jiffies(ATH10K_NSS_OL_REFILL_MS));
++}
++
+ /* ---- claim / begin -------------------------------------------------- */
+ 
+ /* vap案 (stage17-hostact): pin OL handover to the 5 GHz radio
+@@ -1554,6 +1721,8 @@
+ 		ath10k_warn(ar, "nss_ol unregister while handed over, leaking pools\n");
+ 	else
+ 		ath10k_nss_ol_free_pools(radio);
++	if (radio->refill_armed)
++		cancel_delayed_work_sync(&radio->refill_work);
+ 	kfree(radio);
+ }
+ 
+@@ -2154,6 +2323,7 @@
+ 
+ 	ath10k_info(ar, "nss_ol handover complete radio_id=%u stage=%d\n",
+ 		    radio->radio_id, radio->stage);
++	ath10k_nss_ol_refill_arm(ar, radio);
+ 	ath10k_nss_ol_e1_host_marker(ar, "return-to-core_start");
+ 	kfree(msg);
+ 	return 0;

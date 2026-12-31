@@ -1,0 +1,187 @@
+diff -ruN a/drivers/net/wireless/ath/ath10k/core.c b/drivers/net/wireless/ath/ath10k/core.c
+--- a/drivers/net/wireless/ath/ath10k/core.c	2026-12-30 14:35:52.393549848 +0000
++++ b/drivers/net/wireless/ath/ath10k/core.c	2026-12-30 14:36:03.289096049 +0000
+@@ -3316,8 +3316,10 @@
+ 
+ 	/* NSS OL birth: host must not refill the HTT RX ring;
+ 	 * alloc_idx stays 0, rx_ring_cfg fw_idx_init_val reads 0,
+-	 * and NSS HTT_INIT does the first fill after the Q point. */
+-	if (!ath10k_nss_ol_birth(ar)) {
++	 * and NSS HTT_INIT does the first fill after the Q point.
++	 * birth-split: nss_ol_birth_htt_suppress=0 restores the
++	 * stock refill here (before htt_setup) as a diagnostic. */
++	if (!ath10k_nss_ol_birth_htt(ar)) {
+ 		status = ath10k_htt_rx_ring_refill(ar);
+ 		if (status) {
+ 			ath10k_err(ar, "failed to refill htt rx ring: %d\n", status);
+diff -ruN a/drivers/net/wireless/ath/ath10k/htt_rx.c b/drivers/net/wireless/ath/ath10k/htt_rx.c
+--- a/drivers/net/wireless/ath/ath10k/htt_rx.c	2026-12-30 14:35:52.397775967 +0000
++++ b/drivers/net/wireless/ath/ath10k/htt_rx.c	2026-12-30 14:36:03.289750020 +0000
+@@ -226,7 +226,7 @@
+ 	 * quiesced (NSS owns alloc_idx) both forbid host refill.
+ 	 * This also stops the refill-retry timer from re-arming,
+ 	 * since arming only happens below. */
+-	if (ath10k_nss_ol_birth(htt->ar) ||
++	if (ath10k_nss_ol_birth_htt(htt->ar) ||
+ 	    ath10k_nss_ol_quiesced(htt->ar))
+ 		return;
+ 
+diff -ruN a/drivers/net/wireless/ath/ath10k/nss_ol.c b/drivers/net/wireless/ath/ath10k/nss_ol.c
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.c	2026-12-30 14:35:52.385521926 +0000
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c	2026-12-30 14:36:18.453095662 +0000
+@@ -95,6 +95,30 @@
+ MODULE_PARM_DESC(nss_ol_mgmt,
+ 		 "Reroute HTT mgmt TX via NSS MGMT_SEND after handover (default 0)");
+ 
++/* birth-split diagnostic (stage18-vdev): split the birth
++ * suppression family.  Static audit 2026-12-30: the CE5
++ * pre-post cap lives in pci.c, i.e. in ath10k_pci.ko, which
++ * on device is the STOCK module -- the cap never ran, CE5
++ * dest was always fully posted (511 buffers, sw=2/write=1
++ * is a full-ring wrap, reclaim counted 511).  The only birth
++ * suppression actually present in ath10k_core.ko is the HTT
++ * RX refill suppression (core.c + htt_rx.c).  This switch
++ * restores stock HTT RX fill (initial refill before
++ * htt_setup, so rx_ring_cfg fw_idx_init_val reads the filled
++ * alloc_idx, plus replenish) while birth stays armed for
++ * everything else.  Default 1 = suppression as before. */
++static int ath10k_nss_ol_birth_htt_suppress = 1;
++module_param_named(nss_ol_birth_htt_suppress,
++		   ath10k_nss_ol_birth_htt_suppress, int, 0444);
++MODULE_PARM_DESC(nss_ol_birth_htt_suppress,
++		 "1=birth suppresses HTT RX refill (default), 0=stock HTT RX fill (birth-split diagnostic)");
++
++bool ath10k_nss_ol_birth_htt(struct ath10k *ar)
++{
++	return ath10k_nss_ol_birth(ar) &&
++		ath10k_nss_ol_birth_htt_suppress;
++}
++
+ enum ath10k_nss_ol_state {
+ 	ATH10K_NSS_OL_CLAIMED,	/* probe-order slot held, radio not started */
+ 	ATH10K_NSS_OL_BEGUN,	/* operational start, pools allocated */
+@@ -963,9 +987,10 @@
+ 	if (radio->stage >= 2)
+ 		set_bit(ATH10K_FLAG_NSS_OL_BIRTH, &ar->dev_flags);
+ 	ath10k_info(ar,
+-		    "nss_ol begin radio_id=%u stage=%d birth=%d pci=%s\n",
++		    "nss_ol begin radio_id=%u stage=%d birth=%d birth_htt_suppress=%d pci=%s\n",
+ 		    radio->radio_id, radio->stage,
+-		    radio->stage >= 2, dev_name(ar->dev));
++		    radio->stage >= 2,
++		    ath10k_nss_ol_birth_htt_suppress, dev_name(ar->dev));
+ 	return 0;
+ }
+ 
+@@ -1112,7 +1137,7 @@
+ 	ath10k_warn(ar, "nss_ol un-quiesced, host rings restored\n");
+ }
+ 
+-static int ath10k_nss_ol_quiesce(struct ath10k *ar,
++static int __maybe_unused ath10k_nss_ol_quiesce(struct ath10k *ar,
+ 				 struct ath10k_nss_ol_radio *radio)
+ {
+ 	struct ath10k_ce *ce = ath10k_ce_priv(ar);
+@@ -1264,59 +1289,30 @@
+ 	if (!msg)
+ 		return -ENOMEM;
+ 
+-	/* probe2 (stage18-vdev): INIT前二分.  Previous shot ignited
+-	 * at the echo probe right after INIT ACK, POST_RECV never
+-	 * sent.  Bisect what precedes INIT with the same empty WMI
+-	 * echo (soak 2 s + barrier) at three points:
+-	 *   PRE_QUIESCE  birth suppression armed, htt_setup/bank-cfg
+-	 *                done, CE4/CE5 still host-owned (control:
+-	 *                echo at this core_start position itself)
+-	 *   POST_QUIESCE CE4/CE5 quiesced/reclaimed, before NSS
+-	 *                register (convicts quiesce)
+-	 *   PRE_INIT     nss_register_wifi_if done, INIT not sent
+-	 *                (convicts register)
+-	 * All three survive => abort BEFORE INIT (unregister +
+-	 * un-quiesce, no RESET: INIT never sent, nothing to reset)
+-	 * and INIT itself (message content / NSS INIT handling) is
+-	 * the mine by elimination vs the previous shot.  Any probe
+-	 * failure aborts pre-INIT; sequence script reboots if the
+-	 * firmware crashed, else retreats to stock. */
++	/* birth-split (stage18-vdev): probe2 ignited at the
++	 * PRE_QUIESCE echo with HTT RX ring empty (alloc_idx=0,
++	 * fill_cnt=0) and CE5 dest fully posted (511, stock
++	 * ath10k_pci.ko never had the birth cap -- see param
++	 * comment above).  That shot already is the
++	 * "CE5 restored + HTT empty" cell.  The missing cell is
++	 * HTT RX stock-filled (nss_ol_birth_htt_suppress=0) with
++	 * everything else identical, same PRE_QUIESCE echo
++	 * (soak 2 s + barrier): survive => empty HTT ring buries
++	 * the mine; crash => common factor (bank_cfg / ring
++	 * 1024 / pools / echo position), birth family cleared.
++	 * Either way abort BEFORE quiesce (quiesce precondition
++	 * refuses a non-empty RX ring anyway; INIT never sent,
++	 * nothing to reset): core_start error path chip-resets
++	 * and deinit_post clears birth, sequence retreats to
++	 * stock without reboot if no crash. */
+ 	ret = ath10k_nss_ol_e1_soak(ar, 0, "PRE_QUIESCE");
+ 	if (ret)
+ 		goto err_unquiesce;
+-
+-	ret = ath10k_nss_ol_quiesce(ar, radio);
+-	if (ret)
+-		goto err_unquiesce;
+-
+-	ret = ath10k_nss_ol_e1_soak(ar, 0, "POST_QUIESCE");
+-	if (ret)
+-		goto err_unquiesce;
+-
+-	radio->ctx = nss_register_wifi_if(radio->radio_ifnum,
+-					  ath10k_nss_ol_ce_cb,
+-					  ath10k_nss_ol_ext_cb,
+-					  ath10k_nss_ol_event_cb,
+-					  /* nss_wifi_handler drops events when
+-					   * the registered netdev is NULL and
+-					   * passes it (not app_data) to the
+-					   * callback; our callbacks ignore it
+-					   * and resolve the radio by ifnum.
+-					   * umac registers the real osif netdev;
+-					   * no vif exists yet at the Q point. */
+-					  (struct net_device *)radio, 0);
+-	if (!radio->ctx) {
+-		ret = -EIO;
+-		goto err_unquiesce;
+-	}
+-
+-	ret = ath10k_nss_ol_e1_soak(ar, 0, "PRE_INIT");
+-	if (ret)
+-		goto err_unregister;
+ 	ath10k_info(ar,
+-		    "nss_ol probe2 all pre-INIT probes survived, aborting before INIT\n");
++		    "nss_ol birth-split PRE_QUIESCE probe survived birth_htt_suppress=%d, aborting before quiesce\n",
++		    ath10k_nss_ol_birth_htt_suppress);
+ 	ret = -EAGAIN;
+-	goto err_unregister;
++	goto err_unquiesce;
+ 
+ 	ce_priv = ath10k_ce_priv(ar);
+ 	memset(msg, 0, sizeof(*msg));
+diff -ruN a/drivers/net/wireless/ath/ath10k/nss_ol.h b/drivers/net/wireless/ath/ath10k/nss_ol.h
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.h	2026-12-30 14:35:52.389631731 +0000
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.h	2026-12-30 14:36:03.288802609 +0000
+@@ -77,6 +77,9 @@
+ 	return test_bit(ATH10K_FLAG_NSS_OL_BIRTH, &ar->dev_flags);
+ }
+ 
++/* Birth HTT-RX refill suppression (birth-split switchable). */
++bool ath10k_nss_ol_birth_htt(struct ath10k *ar);
++
+ /* Q point passed: host must not touch CE4/CE5/HTT-RX any more. */
+ static inline bool ath10k_nss_ol_quiesced(struct ath10k *ar)
+ {
+@@ -164,6 +167,10 @@
+ {
+ 	return false;
+ }
++static inline bool ath10k_nss_ol_birth_htt(struct ath10k *ar)
++{
++	return false;
++}
+ static inline bool ath10k_nss_ol_quiesced(struct ath10k *ar)
+ {
+ 	return false;

@@ -1,0 +1,105 @@
+diff -ruN a/drivers/net/wireless/ath/ath10k/nss_ol.c b/drivers/net/wireless/ath/ath10k/nss_ol.c
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.c	2026-12-30 14:03:50.881145439 +0000
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c	2026-12-30 14:03:59.429843718 +0000
+@@ -615,12 +615,33 @@
+ 	}
+ }
+ 
+-static void ath10k_nss_ol_e1_soak(struct ath10k *ar, unsigned int step,
+-				  const char *name)
++/* A案分步 WMI 探针 (stage18-vdev): after each handover step's
++ * ACK + 2 s soak, fire ONE empty-semantic WMI -- the stock
++ * ath10k_wmi_barrier() echo (WMI_ECHO_CMDID, waits up to 3 s
++ * for the echo event, no state change).  vap2案 showed the
++ * first WMI after handover ignites regardless of semantics
++ * (leds GPIO / pmf / dynamic_bw / vdev_create all did); this
++ * probe walks the ignition point back through the six steps
++ * to find which step buries the mine.  Soak first, probe
++ * second: a crash in the soak convicts the step alone, a
++ * crash at the probe convicts step+WMI-wake.  Returns the
++ * barrier ret; caller aborts (step 1 pre-POST_RECV via
++ * err_unregister, steps 2-6 via err_stop_reset). */
++static int ath10k_nss_ol_e1_soak(struct ath10k *ar, unsigned int step,
++				 const char *name)
+ {
++	int ret;
++
+ 	ath10k_nss_ol_e1_dump(ar, "soak-begin", step, name);
+ 	msleep(ATH10K_NSS_OL_E1_SOAK_MS);
+ 	ath10k_nss_ol_e1_dump(ar, "soak-done", step, name);
++	ath10k_nss_ol_e1_dump(ar, "probe-before", step, name);
++	ret = ath10k_wmi_barrier(ar);
++	ath10k_info(ar,
++		    "nss_ol probe step=%u name=%s wmi-echo-barrier ret=%d t_ms=%lld\n",
++		    step, name, ret, ktime_to_ms(ktime_get()));
++	ath10k_nss_ol_e1_dump(ar, "probe-after", step, name);
++	return ret;
+ }
+ 
+ /* Host-activity markers after the handover return (core.c).
+@@ -1311,7 +1332,9 @@
+ 	/* E1 soak step 1/6 after INIT ACK.  Replaces the
+ 	 * countermeasure-2 mdelay(100) pacing (2 s >> 100 ms,
+ 	 * order unchanged: INIT -> POST_RECV -> HTT -> TX). */
+-	ath10k_nss_ol_e1_soak(ar, 1, "INIT");
++	ret = ath10k_nss_ol_e1_soak(ar, 1, "INIT");
++	if (ret)
++		goto err_unregister; /* probe fail pre-POST_RECV: reversible */
+ 
+ 	/* POST_RECV: payload all zero, len = init_msg (umac).
+ 	 * Point of no return: mark handed-over before issuing it,
+@@ -1326,7 +1349,9 @@
+ 		goto err_stop_reset;
+ 	/* E1 soak step 2/6 after POST_RECV ACK (replaces
+ 	 * mdelay(100) pacing, see INIT soak). */
+-	ath10k_nss_ol_e1_soak(ar, 2, "POST_RECV");
++	ret = ath10k_nss_ol_e1_soak(ar, 2, "POST_RECV");
++	if (ret)
++		goto err_stop_reset; /* probe ignited/failed at step 2 */
+ 
+ 	memset(msg, 0, sizeof(*msg));
+ 	msg->msg.httinitmsg.radio_id = radio->radio_id;
+@@ -1357,7 +1382,9 @@
+ 		goto err_stop_reset;
+ 	/* E1 soak step 3/6 after HTT_INIT ACK (replaces
+ 	 * mdelay(100) pacing, see INIT soak). */
+-	ath10k_nss_ol_e1_soak(ar, 3, "HTT_INIT");
++	ret = ath10k_nss_ol_e1_soak(ar, 3, "HTT_INIT");
++	if (ret)
++		goto err_stop_reset; /* probe ignited/failed at step 3 */
+ 
+ 	memset(msg, 0, sizeof(*msg));
+ 	/* radio_id and tx_desc_array stay 0: stock umac behaviour */
+@@ -1378,7 +1405,9 @@
+ 		goto err_stop_reset;
+ 	/* E1 soak step 4/6 after TX_INIT ACK (replaces
+ 	 * mdelay(100) pacing, see INIT soak). */
+-	ath10k_nss_ol_e1_soak(ar, 4, "TX_INIT");
++	ret = ath10k_nss_ol_e1_soak(ar, 4, "TX_INIT");
++	if (ret)
++		goto err_stop_reset; /* probe ignited/failed at step 4 */
+ 
+ 	memset(msg, 0, sizeof(*msg));
+ 	msg->msg.peer_freelist_append.addr = (u32)radio->peer_pool_paddr;
+@@ -1391,7 +1420,9 @@
+ 		goto err_stop_reset;
+ 	/* E1 soak step 5/6 after PEER_FREELIST ACK (replaces
+ 	 * mdelay(100) pacing, see INIT soak). */
+-	ath10k_nss_ol_e1_soak(ar, 5, "PEER_FREELIST");
++	ret = ath10k_nss_ol_e1_soak(ar, 5, "PEER_FREELIST");
++	if (ret)
++		goto err_stop_reset; /* probe ignited/failed at step 5 */
+ 
+ 	memset(msg, 0, sizeof(*msg));
+ 	msg->msg.rx_reorder_array_freelist_append.addr =
+@@ -1408,7 +1439,9 @@
+ 
+ 	/* E1 soak step 6/6 after RRA_FREELIST ACK (this step had
+ 	 * no pacing gap before; the soak is new here). */
+-	ath10k_nss_ol_e1_soak(ar, 6, "RRA_FREELIST");
++	ret = ath10k_nss_ol_e1_soak(ar, 6, "RRA_FREELIST");
++	if (ret)
++		goto err_stop_reset; /* probe ignited/failed at step 6 */
+ 
+ 	/* E1 final pause: all six messages ACKed, terminal state
+ 	 * reached, but "handover complete" not yet printed and

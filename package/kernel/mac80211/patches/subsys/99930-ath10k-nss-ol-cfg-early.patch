@@ -1,0 +1,623 @@
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -5922,6 +5922,18 @@
+ 		   arvif->beacon_buf ? "single-buf" : "per-skb");
+ 
+ 	ath10k_nss_ol_e1_host_marker(ar, "mac-before-vdev_create");
++	/* cfg-early phase 0 (99930): alloc+register (mode 1)
++	 * or alloc+register+CONFIGURE (mode 2) before WMI
++	 * vdev_create, umac alloc order; no-op unless
++	 * nss_ol_cfg_early!=0 on the handed 5GHz radio.
++	 * Failure fails add_interface before any WMI vdev
++	 * exists; err path rolls the vap back. */
++	ret = ath10k_nss_ol_vap_early(ar, arvif, vif, 0);
++	if (ret) {
++		ath10k_warn(ar, "nss_ol cfg-early phase0 vdev %i failed: %d\n",
++			    arvif->vdev_id, ret);
++		goto err;
++	}
+ 	ret = ath10k_wmi_vdev_create(ar, arvif->vdev_id, arvif->vdev_type,
+ 				     arvif->vdev_subtype, vif->addr);
+ 	if (ret) {
+@@ -5929,6 +5941,20 @@
+ 			    arvif->vdev_id, ret);
+ 		goto err;
+ 	}
++	/* cfg-early phase 1 (99930): CONFIGURE immediately
++	 * after WMI vdev_create, before the handed-over
++	 * skipped param chain and peer_create, so NSS has
++	 * the vdev object before peer_map is consumed.
++	 * Placed before the mac-after-vdev_create E1 marker:
++	 * peer shot showed the len=20 indications 0.2ms
++	 * after that marker, and the marker's long print
++	 * would widen the race.  Mode 2: latch no-op. */
++	ret = ath10k_nss_ol_vap_early(ar, arvif, vif, 1);
++	if (ret) {
++		ath10k_warn(ar, "nss_ol cfg-early phase1 vdev %i failed: %d\n",
++			    arvif->vdev_id, ret);
++		goto err_vdev_delete;
++	}
+ 	ath10k_nss_ol_e1_host_marker(ar, "mac-after-vdev_create");
+ 
+ 	if (ath10k_nss_ol_handed_over(ar)) {
+@@ -6163,8 +6189,10 @@
+ 		ieee80211_wake_queue(ar->hw, arvif->vdev_id);
+ 	spin_unlock_bh(&ar->htt.tx_lock);
+ 
+-	/* NSS OL wifi_vdev registration (stage>=3 only, else no-op).
+-	 * Sets IEEE80211_OFFLOAD_NSS_OL so mac80211 skips virt_if. */
++	/* NSS OL wifi_vdev registration tail hook: with
++	 * cfg-early this is an idempotent no-op (CONFIGURE
++	 * already ACKed before peer_create, send-once latch);
++	 * legacy stage>=3 completes here as before. */
+ 	ath10k_nss_ol_e1_host_marker(ar, "mac-before-vap_create");
+ 	ret = ath10k_nss_ol_vap_create(ar, arvif, vif);
+ 	if (ret)
+@@ -6183,6 +6211,14 @@
+ 	}
+ 
+ err_vdev_delete:
++	/* cfg-early: NSS vap may already exist (CONFIGURE
++	 * ACKed before peer_create); unregister it before
++	 * WMI vdev delete, mirroring remove_interface.
++	 * Idempotent / NULL-safe.  Phase-1 failure jumps
++	 * here before list_add/free_vdev_map clear; the
++	 * list_del/free-map restore below are harmless on
++	 * the INIT_LIST_HEAD entry / already-set bit. */
++	ath10k_nss_ol_vap_delete(ar, arvif);
+ 	ath10k_wmi_vdev_delete(ar, arvif->vdev_id);
+ 	ar->free_vdev_map |= 1LL << arvif->vdev_id;
+ 	spin_lock_bh(&ar->data_lock);
+@@ -6190,6 +6226,10 @@
+ 	spin_unlock_bh(&ar->data_lock);
+ 
+ err:
++	/* cfg-early phase-0 / WMI vdev_create failure: roll
++	 * back a prepared/configured NSS vap (no WMI vdev
++	 * to delete on this path).  NULL-safe. */
++	ath10k_nss_ol_vap_delete(ar, arvif);
+ 	if (arvif->beacon_buf) {
+ 		if (ar->bus_param.dev_type == ATH10K_DEV_TYPE_HL)
+ 			kfree(arvif->beacon_buf);
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.c
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c
+@@ -95,6 +95,36 @@
+ MODULE_PARM_DESC(nss_ol_mgmt,
+ 		 "Reroute HTT mgmt TX via NSS MGMT_SEND after handover (default 0)");
+ 
++/* cfg-early (99930, stage18-vdev CONFIGURE-early): move the
++ * wifi_vdev alloc/register/CONFIGURE out of the add_interface
++ * tail (after peer_create, stage>=3 only, so at stage=2 it
++ * never ran) to before peer_create, umac order
++ * (alloc -> WMI vdev_create -> CONFIGURE -> peer_create).
++ * Peer shot 2026-12-30: the two len=20 CE5 indications
++ * arrived 0.2ms after mac-after-vdev_create, i.e. peer_map
++ * is emitted at vdev_create and NSS had no vdev object when
++ * it consumed/deformed them; teardown PEER_UNMAPs were
++ * clean HTC+HTT.  Modes:
++ *   0 = off (legacy tail hook, stage>=3 only)
++ *   1 = umac split: alloc+register before WMI vdev_create,
++ *       CONFIGURE immediately after it returns (before the
++ *       skipped param chain and peer_create).  Residual
++ *       race: peer_map may already be consumed by NSS in
++ *       the ~0.2ms window before CONFIGURE is sent.
++ *   2 = alloc+register+CONFIGURE all before WMI
++ *       vdev_create: NSS vdev object provably exists
++ *       before the radio fw can emit peer_map.  No umac
++ *       precedent for CONFIGURE pre-WMI, but the shadow
++ *       probe proved NSS ACKs CONFIGURE for a vdev_id
++ *       that does not exist yet (radio_ifnum=182).
++ * Either mode runs at stage>=2 (handed radio only); the
++ * tail hook becomes an idempotent no-op once CONFIGURE
++ * has ACKed. */
++static int ath10k_nss_ol_cfg_early;
++module_param_named(nss_ol_cfg_early, ath10k_nss_ol_cfg_early, int, 0444);
++MODULE_PARM_DESC(nss_ol_cfg_early,
++		 "CONFIGURE early: 0=off tail/stage>=3, 1=alloc pre-WMI + CONFIGURE post-WMI pre-peer, 2=all pre-WMI");
++
+ /* birth-split diagnostic (stage18-vdev): split the birth
+  * suppression family.  Static audit 2026-12-30: the CE5
+  * pre-post cap lives in pci.c, i.e. in ath10k_pci.ko, which
+@@ -186,6 +216,15 @@
+ 	atomic64_t ext_drop;
+ 	atomic_t ce_diag;
+ 	struct net_device dummy_ndev;
++	/* cfg-early (99930): CONFIGURE nack/timeout latch.
++	 * After a failure the NSS vdev state is unknown, so
++	 * later AP add_interface on this radio fails fast
++	 * instead of proceeding unconfigured on a handed
++	 * radio; reboot is the exit.  cfg_count counts ACKed
++	 * CONFIGUREs (diagnostic, expect 1 for the single
++	 * 5GHz AP of the shot). */
++	bool cfg_failed;
++	u32 cfg_count;
+ };
+ 
+ struct ath10k_nss_ol_vap {
+@@ -194,6 +233,19 @@
+ 	int ifnum;
+ 	struct completion cfg_done;
+ 	int cfg_status;
++	int cfg_error;
++	/* cfg-early (99930) phased lifecycle: prepare
++	 * (alloc+register) and configure (CONFIGURE+ACK)
++	 * are separate steps so alloc can precede WMI
++	 * vdev_create while CONFIGURE follows it (mode 1).
++	 * configured is the send-once latch: every later
++	 * hook (post-WMI, add_interface tail) is a no-op
++	 * once it is set.  vdev_id/mac pin the identity
++	 * the CONFIGURE was sent for. */
++	u32 vdev_id;
++	u8 mac[ETH_ALEN];
++	bool registered;
++	bool configured;
+ };
+ 
+ /* Per-radio state, indexed by probe order.  M520 has two QCA9882. */
+@@ -363,18 +415,48 @@
+ 		container_of(netdev, struct ath10k_nss_ol_radio,
+ 			     dummy_ndev);
+ 	struct ath10k *ar = radio->ar;
+-	u8 head[16] = {};
++	/* cfg-early diag (99930): full-length dump (peer shot
++	 * printed only 16 of the 20 len=20 bytes) plus the
++	 * bytes past skb->len up to the tailroom end, so a
++	 * shifted-but-present peer_map is visible; skb/head/
++	 * data pointers and offsets pin which buffer NSS
++	 * handed back.  before/after bracket a
++	 * dma_sync_single_for_cpu: nss-drv already
++	 * dma_unmap_single(FROM_DEVICE, payload_len)s in
++	 * nss_core_handle_linear_skb, so if sync changes
++	 * the bytes the unmap range/offset did not cover
++	 * the real payload (cache-coherence candidate for
++	 * the len=20 deformation); if before is already a
++	 * clean HTC+HTT frame, CONFIGURE-early fixed the
++	 * NSS side; if both stay garbage, NSS consumed/
++	 * scribbled the buffer itself.  Parsing below uses
++	 * the post-sync bytes, so a pure cache artefact is
++	 * also repaired in the same shot, with the
++	 * before/after log keeping attribution unambiguous. */
++	u8 before[64] = {};
++	u8 after[64] = {};
+ 	unsigned int orig_len = skb->len;
++	unsigned int dump_len, avail;
+ 	unsigned int off = 0;
+ 	enum htt_t2h_msg_type type;
+-	bool valid, fwd;
++	bool valid, fwd, changed;
++	long data_off0;
++	phys_addr_t phys0;
+ 	u8 raw;
+ 
+ 	if (skb_is_nonlinear(skb) && skb_linearize(skb))
+ 		goto drop;
+ 	if (!pskb_may_pull(skb, min_t(unsigned int, skb->len, 32)))
+ 		goto drop;
+-	memcpy(head, skb->data, min_t(unsigned int, skb->len, 16));
++	avail = skb_end_pointer(skb) - skb->data;
++	dump_len = min_t(unsigned int, avail, sizeof(before));
++	memcpy(before, skb->data, dump_len);
++	dma_sync_single_for_cpu(ar->dev, virt_to_phys(skb->data),
++				orig_len, DMA_FROM_DEVICE);
++	memcpy(after, skb->data, dump_len);
++	changed = memcmp(before, after, dump_len) != 0;
++	data_off0 = skb->data - skb->head;
++	phys0 = virt_to_phys(skb->data);
+ 
+ 	/* HTC header: eid/flags/le16 len + 4B.  umac pulls 8
+ 	 * unconditionally; whether NSS forwards raw CE5 buffers
+@@ -406,12 +488,26 @@
+ 	type = ath10k_nss_ol_ce_mapped(ar, raw, &valid);
+ 	fwd = valid && ath10k_nss_ol_ce_whitelisted(type, skb->len);
+ 
+-	if (atomic_inc_return(&radio->ce_diag) <= 128 || fwd)
++	if (atomic_inc_return(&radio->ce_diag) <= 128 || fwd || changed) {
+ 		ath10k_info(ar,
+-			    "nss_ol htt-event-relay ce_cb len=%u off=%u raw=%u type=%d valid=%d fwd=%d head=%16ph fwd_total=%lld drop_total=%lld\n",
+-			    orig_len, off, raw, type, valid, fwd, head,
++			    "nss_ol htt-event-relay ce_cb len=%u off=%u raw=%u type=%d valid=%d fwd=%d changed=%d skb=%p head=%p data_off=%ld tail_off=%ld end_off=%ld truesize=%u nr_frags=%u phys=%pa fwd_total=%lld drop_total=%lld\n",
++			    orig_len, off, raw, type, valid, fwd, changed,
++			    skb, skb->head,
++			    data_off0,
++			    (long)(skb_tail_pointer(skb) - skb->head),
++			    (long)(skb_end_pointer(skb) - skb->head),
++			    skb->truesize, skb_shinfo(skb)->nr_frags,
++			    &phys0,
+ 			    atomic64_read(&radio->ce_fwd),
+ 			    atomic64_read(&radio->ce_drop));
++		ath10k_info(ar,
++			    "nss_ol htt-event-relay ce_cb before=%*ph\n",
++			    dump_len, before);
++		if (changed)
++			ath10k_info(ar,
++				    "nss_ol htt-event-relay ce_cb after=%*ph\n",
++				    dump_len, after);
++	}
+ 	if (fwd) {
+ 		atomic64_inc(&radio->ce_fwd);
+ 		/* Handler returns release=true when caller frees
+@@ -549,6 +645,7 @@
+ 	struct ath10k_nss_ol_vap *vap = app_data;
+ 
+ 	vap->cfg_status = (msg->response == NSS_CMN_RESPONSE_ACK) ? 0 : -EIO;
++	vap->cfg_error = msg->error;
+ 	complete(&vap->cfg_done);
+ }
+ 
+@@ -1794,48 +1891,127 @@
+ 
+ /* ---- VAP lifecycle ------------------------------------------------- */
+ /* Stored in arvif->nss_ol_vap (core.h, CPTCFG_ATH10K_NSS_OL).
+- * vap_create runs at the end of add_interface: WMI vdev_create
+- * has happened, vdev_start/up has not (that waits for hostapd
+- * channel/beacon config via chanctx assignment + bss_info), so
+- * CONFIGURE here is after-create / before-up as required.
+- * The virt_if skip flag is set only on CONFIGURE ACK, and
+- * add_interface runs before ieee80211_do_open creates virt_if,
+- * so the mutex holds.  A CONFIGURE timeout leaves NSS vdev
+- * state unknown: the vif fails to come up, the radio stays
+- * handed over, and retrying add_interface on the same radio is
+- * not proven safe (dynamic ifnum is recycled below).
++ *
++ * cfg-early (99930): the lifecycle is split into prepare
++ * (dynamic alloc + nss_register_wifi_vdev_if) and configure
++ * (CONFIGURE + synchronous ACK) so mac.c can place them
++ * around WMI vdev_create, umac order, instead of the old
++ * single tail hook after peer_create (which also never ran
++ * at stage=2: stage<3 returned 0, so NSS had no vdev
++ * object when the vdev_create peer_map indications arrived
++ * on CE5 -- peer shot 2026-12-30, len=20 deformed, while
++ * teardown PEER_UNMAPs were clean).
++ *
++ * Hooks (mac.c add_interface, conf_mutex held throughout,
++ * so prepare/configure/tail cannot interleave):
++ *   phase 0, after vdev_id/MAC known, before WMI
++ *     vdev_create: mode 1 prepare, mode 2 prepare+configure
++ *   phase 1, immediately after WMI vdev_create succeeds
++ *     (before the handed-over skipped param chain and
++ *     peer_create): mode 1 configure, mode 2 no-op check
++ *   tail (legacy position): idempotent completion -- a
++ *     no-op once configured, full prepare+configure only
++ *     for stage>=3 legacy or if an early hook was somehow
++ *     missed at cfg_early!=0 (loud log; still send-once).
++ *
++ * Gating: only a handed radio (state HANDED, which the
++ * 5GHz PCI gate in begin() restricts to 0000:01:00.0 with
++ * radio_mask=1) at stage>=2 with cfg_early!=0, or the
++ * legacy stage>=3 tail.  Non-handed / 2.4GHz / monitor
++ * vifs return 0 untouched, so the skipped-set, fill and
++ * PCI gating behaviour is unchanged.  AP only: other types
++ * on a handed radio fail loudly (-EOPNOTSUPP) as before,
++ * rather than black-holing.
++ *
++ * Idempotence / send-once: arvif->nss_ol_vap is the latch.
++ * prepare returns 0 if a vap already exists for this
++ * arvif (identity re-checked against vdev_id/MAC, mismatch
++ * is -EEXIST); configure returns 0 once vap->configured.
++ * memset(arvif) at add_interface entry zeroes the pointer
++ * per add, and remove_interface / the add err paths call
++ * vap_delete, so a re-added vif starts clean.
++ *
++ * Failure: alloc/register/CONFIGURE failure rolls back
++ * unregister+dealloc and fails add_interface (err path
++ * deletes the WMI vdev if it was created).  CONFIGURE
++ * nack/timeout additionally sets radio->cfg_failed: NSS
++ * vdev state is then unknown (timeout) or refused, the
++ * recycled ifnum must not be trusted, and later AP adds
++ * on this radio fail fast instead of running
++ * unconfigured; reboot is the exit (sequence script
++ * classifies CFG-FAIL and planned-reboots, no retry).
++ * A CONFIGURE timeout leaves open whether NSS created
++ * the object -- same residual as the old draft, now
++ * latched instead of silently retryable.
++ *
++ * The virt_if skip flag is set on CONFIGURE ACK, still
++ * inside add_interface, before ieee80211_do_open creates
++ * virt_if.  vif_active (mgmt gate) becomes true at ACK,
++ * i.e. before peer_create in early modes; no mgmt frame
++ * can be queued before vdev_start/up, so this only
++ * enables the later mgmt single shot.  INTERFACE_UP/DOWN
++ * are still not sent (unchanged draft scope): if mgmt
++ * fails with CONFIGURE ACKed, UP is the next variable,
++ * not conflated into this shot.
+  */
+ 
+-int ath10k_nss_ol_vap_create(struct ath10k *ar, struct ath10k_vif *arvif,
+-			     struct ieee80211_vif *vif)
++static bool ath10k_nss_ol_cfg_wanted(struct ath10k *ar,
++				     struct ath10k_nss_ol_radio *radio,
++				     bool early)
++{
++	if (!radio || radio->state != ATH10K_NSS_OL_HANDED)
++		return false;
++	/* 5GHz gate, explicit: begin() already refuses to hand
++	 * over a non-0000:01:00.0 radio, but never CONFIGURE
++	 * a vdev on any other radio even if state says HANDED. */
++	if (!ath10k_nss_ol_is_5ghz(ar))
++		return false;
++	if (early)
++		return ath10k_nss_ol_cfg_early != 0 && radio->stage >= 2;
++	return radio->stage >= 3 || ath10k_nss_ol_cfg_early != 0;
++}
++
++static int ath10k_nss_ol_vap_prepare(struct ath10k *ar,
++				     struct ath10k_vif *arvif,
++				     struct ieee80211_vif *vif,
++				     bool early)
+ {
+ 	struct ath10k_nss_ol_radio *radio = ath10k_nss_ol_find(ar);
+ 	struct ath10k_nss_ol_vap *vap;
+-	struct nss_wifi_vdev_msg *msg = NULL;
+-	unsigned long timeout;
+ 	int ret;
+ 
+-	if (!radio || radio->stage < 3 ||
+-	    radio->state != ATH10K_NSS_OL_HANDED)
++	if (!ath10k_nss_ol_cfg_wanted(ar, radio, early))
++		return 0;
++	if (vif->type == NL80211_IFTYPE_MONITOR)
+ 		return 0;
+ 	if (vif->type != NL80211_IFTYPE_AP) {
+-		/* Single AP VAP first.  STA/mesh/IBSS on an OL radio
+-		 * would get a virt_if but their TX is gated off CE4
+-		 * and RX never reaches mac80211: fail loudly instead
+-		 * of silently black-holing.  Monitor is tolerated
+-		 * (mac80211 virtual monitor) but sees no data. */
+-		if (vif->type == NL80211_IFTYPE_MONITOR)
+-			return 0;
+-		ath10k_warn(ar, "nss_ol: vif type %d not supported on OL radio\n",
++		ath10k_warn(ar, "nss_ol cfg-early: vif type %d not supported on OL radio\n",
+ 			    vif->type);
+ 		return -EOPNOTSUPP;
+ 	}
++	if (radio->cfg_failed) {
++		ath10k_warn(ar, "nss_ol cfg-early: previous CONFIGURE failed, refusing vdev %u (reboot required)\n",
++			    arvif->vdev_id);
++		return -EIO;
++	}
++	vap = arvif->nss_ol_vap;
++	if (vap) {
++		if (vap->vdev_id != arvif->vdev_id ||
++		    !ether_addr_equal(vap->mac, vif->addr)) {
++			ath10k_warn(ar, "nss_ol cfg-early: vap identity mismatch vdev %u/%u\n",
++				    vap->vdev_id, arvif->vdev_id);
++			return -EEXIST;
++		}
++		return 0; /* already prepared: send-once latch */
++	}
+ 
+ 	vap = kzalloc(sizeof(*vap), GFP_KERNEL);
+ 	if (!vap)
+ 		return -ENOMEM;
+ 	vap->radio = radio;
+ 	vap->netdev = ieee80211_vif_to_wdev(vif)->netdev;
++	vap->vdev_id = arvif->vdev_id;
++	ether_addr_copy(vap->mac, vif->addr);
+ 	init_completion(&vap->cfg_done);
+ 	vap->ifnum = nss_dynamic_interface_alloc_node(
+ 		NSS_DYNAMIC_INTERFACE_TYPE_VAP);
+@@ -1848,54 +2024,149 @@
+ 					ath10k_nss_ol_special_cb,
+ 					ath10k_nss_ol_vdev_event_cb,
+ 					vap->netdev, 0);
+-	if (ret)
+-		goto err_dealloc;
++	if (ret) {
++		nss_dynamic_interface_dealloc_node(
++			vap->ifnum, NSS_DYNAMIC_INTERFACE_TYPE_VAP);
++		kfree(vap);
++		return ret;
++	}
++	vap->registered = true;
++	arvif->nss_ol_vap = vap;
++	ath10k_info(ar, "nss_ol cfg-early prepare vdev=%u ifnum=%d radio_ifnum=%u mac=%pM mode=%d\n",
++		    vap->vdev_id, vap->ifnum, radio->radio_ifnum,
++		    vap->mac, ath10k_nss_ol_cfg_early);
++	return 0;
++}
++
++static int ath10k_nss_ol_vap_configure(struct ath10k *ar,
++				       struct ath10k_vif *arvif,
++				       struct ieee80211_vif *vif,
++				       bool early)
++{
++	struct ath10k_nss_ol_vap *vap = arvif->nss_ol_vap;
++	struct ath10k_nss_ol_radio *radio;
++	struct nss_wifi_vdev_msg *msg;
++	unsigned long timeout;
++	u32 epid = ar->htt.eid;
++	int ret;
++
++	if (!vap)
++		return 0; /* not prepared: gating said no (stock vif) */
++	if (vap->configured)
++		return 0; /* send-once latch */
++	radio = vap->radio;
++	if (radio->cfg_failed)
++		return -EIO;
+ 
+ 	msg = kzalloc(sizeof(*msg), GFP_KERNEL);
+-	if (!msg) {
+-		ret = -ENOMEM;
+-		goto err_unregister;
+-	}
++	if (!msg)
++		return -ENOMEM;
++	/* CONFIGURE payload, umac/firmware-evidenced values
++	 * (stage5-quiesce/vdev/VDEV-CONFIG.md): the old draft
++	 * left epid/downloadlen/hdrcache/opmode zero, which
++	 * firmware rejects (opmode<1 -> error=4) or silently
++	 * misroutes.  radio_ifnum = NSS_WIFI_INTERFACE0 +
++	 * radio_id = 182 for the 5GHz radio (shadow probe:
++	 * 182 ACK, 0 -> error=9).  len is the 64B payload. */
++	BUILD_BUG_ON(sizeof(msg->msg.vdev_config) != 64);
+ 	memcpy(msg->msg.vdev_config.mac_addr, vif->addr, ETH_ALEN);
+ 	msg->msg.vdev_config.radio_ifnum = radio->radio_ifnum;
+ 	msg->msg.vdev_config.vdev_id = arvif->vdev_id;
+-	msg->msg.vdev_config.hdrcachelen = 24; /* umac-evidenced */
+-	/* epid/downloadlen/hdrcache/opmode: values TBD from umac
+-	 * vap_create reverse engineering; left zero in draft.
+-	 * Filling these wrong does not get a clean reject, it
+-	 * silently emits malformed frames. */
++	msg->msg.vdev_config.epid = epid;
++	msg->msg.vdev_config.downloadlen = 88;
++	msg->msg.vdev_config.hdrcachelen = 24;
++	msg->msg.vdev_config.hdrcache[0] = epid;
++	msg->msg.vdev_config.hdrcache[1] = 0;
++	msg->msg.vdev_config.hdrcache[2] = 0x07c04001;
++	msg->msg.vdev_config.hdrcache[3] = 0;
++	msg->msg.vdev_config.hdrcache[4] = 0;
++	msg->msg.vdev_config.hdrcache[5] = 0x0000ffff;
++	msg->msg.vdev_config.opmode = 1; /* AP; STA=3, IBSS=2 */
++	ath10k_info(ar, "nss_ol cfg-early CONFIGURE send vdev=%u ifnum=%d radio_ifnum=%u epid=%u downloadlen=88 hdrcachelen=24 hdrcache=%08x,%08x,%08x,%08x,%08x,%08x opmode=1 mac=%pM early=%d mode=%d\n",
++		    arvif->vdev_id, vap->ifnum, radio->radio_ifnum,
++		    epid,
++		    msg->msg.vdev_config.hdrcache[0],
++		    msg->msg.vdev_config.hdrcache[1],
++		    msg->msg.vdev_config.hdrcache[2],
++		    msg->msg.vdev_config.hdrcache[3],
++		    msg->msg.vdev_config.hdrcache[4],
++		    msg->msg.vdev_config.hdrcache[5],
++		    vif->addr, early, ath10k_nss_ol_cfg_early);
+ 	nss_wifi_vdev_msg_init(msg, vap->ifnum,
+ 			       NSS_WIFI_VDEV_INTERFACE_CONFIGURE_MSG,
+ 			       sizeof(msg->msg.vdev_config),
+ 			       (nss_wifi_vdev_msg_callback_t *)ath10k_nss_ol_cfg_cb, vap);
+ 	if (nss_wifi_vdev_tx_msg(radio->ctx, msg) != NSS_TX_SUCCESS) {
+-		ret = -EIO;
+-		goto err_unregister;
++		ath10k_warn(ar, "nss_ol cfg-early CONFIGURE vdev %u tx failed\n",
++			    arvif->vdev_id);
++		kfree(msg);
++		radio->cfg_failed = true;
++		return -EIO;
+ 	}
+ 	timeout = wait_for_completion_timeout(&vap->cfg_done,
+ 					      msecs_to_jiffies(1000));
+ 	if (!timeout || vap->cfg_status) {
+-		ath10k_warn(ar, "nss_ol CONFIGURE vdev %u %s\n",
++		ath10k_warn(ar, "nss_ol cfg-early CONFIGURE vdev %u %s error=%d (NSS vdev state unknown, reboot required)\n",
+ 			    arvif->vdev_id,
+-			    timeout ? "rejected" : "timeout, NSS vdev state unknown");
++			    timeout ? "rejected" : "timeout",
++			    vap->cfg_error);
++		kfree(msg);
++		radio->cfg_failed = true;
+ 		ret = timeout ? -EIO : -ETIMEDOUT;
+-		goto err_unregister;
++		return ret;
+ 	}
+ 	kfree(msg);
+-	arvif->nss_ol_vap = vap;
++	vap->configured = true;
++	radio->cfg_count++;
+ 	/* Mutual exclusion with virt_if redirect: mac80211 skips
+ 	 * virt_if creation for vifs carrying this flag. */
+ 	vif->offload_flags |= IEEE80211_OFFLOAD_NSS_OL;
++	ath10k_info(ar, "nss_ol cfg-early CONFIGURE ACK vdev=%u ifnum=%d cfg_count=%u\n",
++		    arvif->vdev_id, vap->ifnum, radio->cfg_count);
+ 	return 0;
++}
+ 
+-err_unregister:
+-	kfree(msg);
+-	nss_unregister_wifi_vdev_if(vap->ifnum);
+-err_dealloc:
+-	nss_dynamic_interface_dealloc_node(vap->ifnum,
+-					   NSS_DYNAMIC_INTERFACE_TYPE_VAP);
+-	kfree(vap);
+-	return ret;
++/* Early hook from add_interface: phase 0 = before WMI
++ * vdev_create, phase 1 = immediately after it succeeds,
++ * both before peer_create.  On failure the caller fails
++ * add_interface; vap_delete in the err path rolls back
++ * prepare, and cfg_failed latches CONFIGURE failures. */
++int ath10k_nss_ol_vap_early(struct ath10k *ar, struct ath10k_vif *arvif,
++			    struct ieee80211_vif *vif, int phase)
++{
++	int ret;
++
++	if (!ath10k_nss_ol_cfg_early)
++		return 0;
++	if (phase == 0) {
++		ret = ath10k_nss_ol_vap_prepare(ar, arvif, vif, true);
++		if (ret || ath10k_nss_ol_cfg_early != 2)
++			return ret;
++		return ath10k_nss_ol_vap_configure(ar, arvif, vif, true);
++	}
++	/* phase 1: mode 2 already configured pre-WMI (no-op
++	 * via latch); mode 1 configures now, before the
++	 * skipped param chain and peer_create. */
++	return ath10k_nss_ol_vap_configure(ar, arvif, vif, true);
++}
++
++/* Legacy tail hook: completion only.  Once early CONFIGURE
++ * ACKed this is a no-op; it never re-sends. */
++int ath10k_nss_ol_vap_create(struct ath10k *ar, struct ath10k_vif *arvif,
++			     struct ieee80211_vif *vif)
++{
++	struct ath10k_nss_ol_vap *vap = arvif->nss_ol_vap;
++	int ret;
++
++	if (vap && vap->configured)
++		return 0;
++	if (vap)
++		ath10k_warn(ar, "nss_ol cfg-early tail fallback: prepared but not configured vdev=%u (early hook missed?)\n",
++			    arvif->vdev_id);
++	ret = ath10k_nss_ol_vap_prepare(ar, arvif, vif, false);
++	if (ret)
++		return ret;
++	return ath10k_nss_ol_vap_configure(ar, arvif, vif, false);
+ }
+ 
+ void ath10k_nss_ol_vap_delete(struct ath10k *ar, struct ath10k_vif *arvif)
+@@ -1905,12 +2176,17 @@
+ 	if (!vap)
+ 		return;
+ 	arvif->nss_ol_vap = NULL;
+-	/* Runs before WMI vdev_delete (mac.c hook).  No NSS
+-	 * vdev-disable message is sent in this draft: whether
++	/* Runs before WMI vdev_delete (mac.c remove/err hooks).
++	 * No NSS vdev-disable message is sent: whether
+ 	 * unregister alone stops NSS queueing for this vdev is
+ 	 * unproven, so interface down/up cycles on an OL radio
+-	 * are a residual risk, not a supported operation yet. */
+-	nss_unregister_wifi_vdev_if(vap->ifnum);
++	 * are a residual risk, not a supported operation yet.
++	 * Idempotent: safe on prepared-only, configured, and
++	 * already-deleted (NULL) vaps. */
++	ath10k_info(ar, "nss_ol cfg-early vap_delete vdev=%u ifnum=%d configured=%d\n",
++		    vap->vdev_id, vap->ifnum, vap->configured);
++	if (vap->registered)
++		nss_unregister_wifi_vdev_if(vap->ifnum);
+ 	nss_dynamic_interface_dealloc_node(vap->ifnum,
+ 					   NSS_DYNAMIC_INTERFACE_TYPE_VAP);
+ 	kfree(vap);
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.h
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.h
+@@ -62,6 +62,11 @@
+ bool ath10k_nss_ol_recovery_blocked(struct ath10k *ar);
+ int ath10k_nss_ol_vap_create(struct ath10k *ar, struct ath10k_vif *arvif,
+ 			     struct ieee80211_vif *vif);
++/* cfg-early (99930): phase 0 before WMI vdev_create,
++ * phase 1 immediately after it, both before peer_create.
++ * No-op unless nss_ol_cfg_early!=0 on a handed radio. */
++int ath10k_nss_ol_vap_early(struct ath10k *ar, struct ath10k_vif *arvif,
++			    struct ieee80211_vif *vif, int phase);
+ void ath10k_nss_ol_vap_delete(struct ath10k *ar, struct ath10k_vif *arvif);
+ int ath10k_nss_ol_vap_xmit(struct ath10k_vif *arvif, struct sk_buff *skb);
+ bool ath10k_nss_ol_vif_active(struct ath10k_vif *arvif);
+@@ -135,6 +140,13 @@
+ {
+ 	return 0;
+ }
++static inline int ath10k_nss_ol_vap_early(struct ath10k *ar,
++					  struct ath10k_vif *arvif,
++					  struct ieee80211_vif *vif,
++					  int phase)
++{
++	return 0;
++}
+ static inline void ath10k_nss_ol_vap_delete(struct ath10k *ar,
+ 					    struct ath10k_vif *arvif)
+ {

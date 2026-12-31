@@ -1,0 +1,87 @@
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -5310,11 +5310,23 @@
+ 	}
+ 
+ 	ath10k_nss_ol_e1_host_marker(ar, "mac-after-rfkill");
+-	param = ar->wmi.pdev_param->pmf_qos;
+-	ret = ath10k_wmi_pdev_set_param(ar, param, 1);
+-	if (ret) {
+-		ath10k_warn(ar, "failed to enable PMF QOS: %d\n", ret);
+-		goto err_core_stop;
++	if (ath10k_nss_ol_handed_over(ar)) {
++		/* pmf案 (stage17-hostact): single variable vs leds --
++		 * leds already skips pktlog_disable + leds_start;
++		 * additionally skip the pmf_qos pdev_param WMI
++		 * (crash 4.3ms after mac-after-pmf_qos marker in
++		 * leds run) when handed over to NSS OL. */
++		ath10k_info(ar,
++			    "nss_ol pmf pmf_qos skipped handed_over param=%d\n",
++			    ar->wmi.pdev_param->pmf_qos);
++		ret = 0;
++	} else {
++		param = ar->wmi.pdev_param->pmf_qos;
++		ret = ath10k_wmi_pdev_set_param(ar, param, 1);
++		if (ret) {
++			ath10k_warn(ar, "failed to enable PMF QOS: %d\n", ret);
++			goto err_core_stop;
++		}
+ 	}
+ 
+ 	ath10k_nss_ol_e1_host_marker(ar, "mac-after-pmf_qos");
+@@ -5325,6 +5337,7 @@
+ 		goto err_core_stop;
+ 	}
+ 
++	ath10k_nss_ol_e1_host_marker(ar, "mac-after-dynamic_bw");
+ 	if (test_bit(WMI_SERVICE_SPOOF_MAC_SUPPORT, ar->wmi.svc_map)) {
+ 		ret = ath10k_wmi_scan_prob_req_oui(ar, ar->mac_addr);
+ 		if (ret) {
+@@ -5333,6 +5346,7 @@
+ 		}
+ 	}
+ 
++	ath10k_nss_ol_e1_host_marker(ar, "mac-after-oui");
+ 	if (test_bit(WMI_SERVICE_ADAPTIVE_OCS, ar->wmi.svc_map)) {
+ 		ret = ath10k_wmi_adaptive_qcs(ar, true);
+ 		if (ret) {
+@@ -5342,6 +5356,7 @@
+ 		}
+ 	}
+ 
++	ath10k_nss_ol_e1_host_marker(ar, "mac-after-ocs");
+ 	if (test_bit(WMI_SERVICE_BURST, ar->wmi.svc_map)) {
+ 		param = ar->wmi.pdev_param->burst_enable;
+ 		ret = ath10k_wmi_pdev_set_param(ar, param, 0);
+@@ -5381,6 +5396,7 @@
+ 		goto err_core_stop;
+ 	}
+ 
++	ath10k_nss_ol_e1_host_marker(ar, "mac-after-arp_ac");
+ 	if (test_bit(ATH10K_FW_FEATURE_SUPPORTS_ADAPTIVE_CCA,
+ 		     ar->running_fw->fw_file.fw_features)) {
+ 		ret = ath10k_wmi_pdev_enable_adaptive_cca(ar, 1,
+@@ -5405,6 +5421,7 @@
+ 
+ 	ar->ani_enabled = true;
+ 
++	ath10k_nss_ol_e1_host_marker(ar, "mac-after-ani");
+ 	if (ath10k_peer_stats_enabled(ar)) {
+ 		param = ar->wmi.pdev_param->peer_stats_update_period;
+ 		ret = ath10k_wmi_pdev_set_param(ar, param,
+@@ -5417,6 +5434,7 @@
+ 		}
+ 	}
+ 
++	ath10k_nss_ol_e1_host_marker(ar, "mac-after-peerstats");
+ 	param = ar->wmi.pdev_param->enable_btcoex;
+ 	if (test_bit(WMI_SERVICE_COEX_GPIO, ar->wmi.svc_map) &&
+ 	    test_bit(ATH10K_FW_FEATURE_BTCOEX_PARAM,
+@@ -5431,6 +5449,7 @@
+ 		clear_bit(ATH10K_FLAG_BTCOEX, &ar->dev_flags);
+ 	}
+ 
++	ath10k_nss_ol_e1_host_marker(ar, "mac-after-btcoex");
+ 	if (test_bit(WMI_SERVICE_BB_TIMING_CONFIG_SUPPORT, ar->wmi.svc_map)) {
+ 		ret = __ath10k_fetch_bb_timing_dt(ar, &bb_timing);
+ 		if (!ret) {

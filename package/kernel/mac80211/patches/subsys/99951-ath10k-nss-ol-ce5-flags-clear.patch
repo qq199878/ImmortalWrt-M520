@@ -1,0 +1,51 @@
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.c
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c
+@@ -1250,6 +1250,48 @@
+ 	if (ce5->sw_index != ce5->write_index ||
+ 	    ce4->sw_index != ce4->write_index)
+ 		return -EIO;
++
++	/* ce5fix (99951): single-variable fix for the
++	 * ce5census c1 verdict.  Census proved exactly one
++	 * stock-residue descriptor in the CE5 dest ring:
++	 * slot 2 (sw-1 at quiesce, never reposted by NSS),
++	 * addr unaligned, nbytes=0, flags=0xfffc, all other
++	 * 511 descriptors flags=0/nbytes=0.  Three traps at
++	 * PC=40014A9C landed exactly when ce5_drri wrapped
++	 * onto slot 2 (ce_total=510).  Clear flags on all
++	 * CE5 dest descriptors here: after quiesce/reclaim
++	 * (ring empty, host-owned, CE5 IRQ masked, NAPI
++	 * synchronised), before INIT hands the ring to NSS.
++	 * addr deliberately untouched (clearing it would
++	 * invite CE DMA to address 0); nbytes already all
++	 * zero per census.  99950 census stays as evidence:
++	 * expect fl_nz=0/fl_or=0000 from the first ce_cb. */
++	{
++		struct ce_desc *ce5fix_base =
++			ce5->base_addr_owner_space;
++		unsigned int ce5fix_i, ce5fix_before = 0;
++		unsigned int ce5fix_after = 0;
++
++		for (ce5fix_i = 0; ce5fix_i < ce5->nentries;
++		     ce5fix_i++) {
++			if (ce5fix_base[ce5fix_i].flags)
++				ce5fix_before++;
++			ce5fix_base[ce5fix_i].flags = 0;
++		}
++		/* Descriptor ring is coherent (reclaim writes
++		 * nbytes the same way); wmb orders the clear
++		 * before the INIT message that follows. */
++		wmb();
++		for (ce5fix_i = 0; ce5fix_i < ce5->nentries;
++		     ce5fix_i++) {
++			if (ce5fix_base[ce5fix_i].flags)
++				ce5fix_after++;
++		}
++		ath10k_info(ar,
++			    "nss_ol ce5fix cleared CE5 dest descriptor flags nentries=%u fl_nz_before=%u fl_nz_after=%u sw=%u\n",
++			    ce5->nentries, ce5fix_before,
++			    ce5fix_after, ce5->sw_index);
++	}
+ 
+ 	ath10k_info(ar,
+ 		    "nss_ol quiesced: CE4 src %u/%u CE5 dest %u/%u alloc_idx %u fill_cnt %d\n",

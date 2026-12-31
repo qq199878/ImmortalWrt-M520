@@ -1,0 +1,1369 @@
+Subject: [PATCH] ath10k: NSS OL quiesce state machine, Q point handover, sync ACK
+
+Replaces stage4 draft glue: probe-order claim, operational-only
+begin/birth arming, bank cfg from htt_setup, Q-point quiesce
+(gate/drain/CE5 reclaim), synchronous NSS ACK sequence with
+POST_RECV as point of no return, un-quiesce vs wedge failure
+policy, STOP/RESET deinit split around chip reset, recovery
+block.  Real-ring still refused unless nss_ol_allow_realring=1.
+Applies after stage4 0001-0003.
+---
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.c
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c
+@@ -1,17 +1,22 @@
+ /* SPDX-License-Identifier: ISC */
+ /*
+  * ath10k NSS OL glue - DRAFT, not hardware validated, default off.
+- * See nss_ol.h for stage definitions.  Numeric constants follow
+- * QSDK umac (M520 stock / R7800) reverse engineering:
++ * See nss_ol.h for stage definitions and the Q point contract.
++ * Numeric constants follow QSDK umac (M520 stock / R7800) reverse
++ * engineering:
+  *  - pmap/q_state: 4916 B, 530 peers x 8 TIDs
+  *  - frag/ext desc: 20 B each on QCA9882 (target_type=10 class),
+- *    pool = max_num_pending_tx (1424)
++ *    pool = max_num_pending_tx (1424), allocated at 64 B/entry
++ *    so a firmware stride assumption of 64 cannot run off the end
+  *  - HTT TX desc pool: stride 24, base_vaddr = pool+8,
+  *    base_paddr = pool base (asymmetric, stock behaviour)
+  *  - peer freelist 256K/175000/67, rra freelist 64K/35400/67
+  * NSS message order follows the NSS firmware state machine, NOT
+  * umac order: INIT -> POST_RECV -> HTT_INIT -> TX_INIT ->
+- * PEER_FREELIST -> RRA_FREELIST.
++ * PEER_FREELIST -> RRA_FREELIST.  Every message is sent
++ * synchronously: the next one is only issued after the firmware
++ * ACKs the previous one (shadow probe did the same).  POST_RECV
++ * is the point of no return for ring ownership.
+  */
+ #include <linux/module.h>
+ #include <linux/pci.h>
+@@ -19,6 +24,8 @@
+ #include <linux/completion.h>
+ #include <linux/etherdevice.h>
+ #include <linux/dma-mapping.h>
++#include <linux/delay.h>
++#include <linux/netdevice.h>
+ 
+ #include "core.h"
+ #include "ce.h"
+@@ -30,6 +37,7 @@
+ #define ATH10K_NSS_OL_PMAP_PEERS	530
+ #define ATH10K_NSS_OL_PMAP_TIDS		8
+ #define ATH10K_NSS_OL_FRAG_DESC_SIZE	20
++#define ATH10K_NSS_OL_FRAG_ALLOC_STRIDE	64
+ #define ATH10K_NSS_OL_TX_DESC_STRIDE	24
+ #define ATH10K_NSS_OL_TARGET_TYPE	10 /* Cascade; 9882 has no own type */
+ #define ATH10K_NSS_OL_PEER_POOL_SIZE	(256 * 1024)
+@@ -37,6 +45,8 @@
+ #define ATH10K_NSS_OL_RRA_POOL_SIZE	(64 * 1024)
+ #define ATH10K_NSS_OL_RRA_POOL_LEN	35400
+ #define ATH10K_NSS_OL_FREELIST_NUM	67
++#define ATH10K_NSS_OL_ACK_TIMEOUT_MS	2000
++#define ATH10K_NSS_OL_DRAIN_TIMEOUT_MS	500
+ 
+ static int ath10k_nss_ol_enable;
+ module_param_named(nss_ol_enable, ath10k_nss_ol_enable, int, 0444);
+@@ -48,6 +58,12 @@
+ MODULE_PARM_DESC(nss_ol_stage,
+ 		 "1=bank-cfg probe, 2=real-ring handover, 3=+vdev datapath");
+ 
++static int ath10k_nss_ol_allow_realring;
++module_param_named(nss_ol_allow_realring, ath10k_nss_ol_allow_realring,
++		   int, 0444);
++MODULE_PARM_DESC(nss_ol_allow_realring,
++		 "Second key for stage>=2: actually hand CE4/CE5/HTT-RX to NSS (default 0 = refuse at Q point)");
++
+ static int ath10k_nss_ol_bankcfg_qstate = 1;
+ module_param_named(nss_ol_bankcfg_qstate, ath10k_nss_ol_bankcfg_qstate,
+ 		   int, 0444);
+@@ -59,13 +75,27 @@
+ MODULE_PARM_DESC(nss_ol_radio_mask,
+ 		 "Bitmask of radios (by probe order) allowed to offload");
+ 
++enum ath10k_nss_ol_state {
++	ATH10K_NSS_OL_CLAIMED,	/* probe-order slot held, radio not started */
++	ATH10K_NSS_OL_BEGUN,	/* operational start, pools allocated */
++	ATH10K_NSS_OL_QUIESCED,	/* Q point: host paths gated off */
++	ATH10K_NSS_OL_HANDED,	/* POST_RECV issued: NSS owns the rings */
++	ATH10K_NSS_OL_WEDGED,	/* ownership unknown: reboot to recover */
++};
++
+ struct ath10k_nss_ol_radio {
+ 	struct ath10k *ar;
+ 	struct nss_ctx_instance *ctx;
+ 	u32 radio_id;
+ 	u32 radio_ifnum;
+ 	int stage;
+-	bool rings_handed_over;
++	enum ath10k_nss_ol_state state;
++	bool bank_cfg_sent;
++	bool init_sent;		/* NSS INIT ACKed, RESET owed on abort */
++	/* synchronous ACK tracking for wifi_if messages */
++	struct completion ack_done;
++	u32 ack_type;
++	int ack_status;
+ 	/* host-allocated DMA pools shared with radio fw and/or NSS */
+ 	void *pmap_vaddr;
+ 	dma_addr_t pmap_paddr;
+@@ -80,6 +110,7 @@
+ 	atomic64_t exc_rx;
+ 	atomic64_t exc_drop;
+ 	atomic64_t special_drop;
++	atomic64_t tx_gated_drop;
+ };
+ 
+ struct ath10k_nss_ol_vap {
+@@ -94,13 +125,48 @@
+ static struct ath10k_nss_ol_radio *ath10k_nss_ol_radios[3];
+ static DEFINE_MUTEX(ath10k_nss_ol_lock);
+ 
++static struct ath10k_nss_ol_radio *
++ath10k_nss_ol_find(struct ath10k *ar)
++{
++	struct ath10k_nss_ol_radio *radio = NULL;
++	int i;
++
++	mutex_lock(&ath10k_nss_ol_lock);
++	for (i = 0; i < ARRAY_SIZE(ath10k_nss_ol_radios); i++)
++		if (ath10k_nss_ol_radios[i] &&
++		    ath10k_nss_ol_radios[i]->ar == ar)
++			radio = ath10k_nss_ol_radios[i];
++	mutex_unlock(&ath10k_nss_ol_lock);
++	return radio;
++}
++
++static bool ath10k_nss_ol_wanted(struct ath10k *ar)
++{
++	return ath10k_nss_ol_enable && ath10k_nss_ol_stage > 0;
++}
++
++/* Operational starts only: the probe-fw core_start (state OFF,
++ * immediately stopped again to learn capabilities) and UTF must
++ * run the plain host sequence, or stage>=2 would hand rings to
++ * NSS and tear them down again before mac80211 even registers.
++ */
++static bool ath10k_nss_ol_operational(struct ath10k *ar)
++{
++	return ar->state == ATH10K_STATE_ON ||
++	       ar->state == ATH10K_STATE_RESTARTED;
++}
++
+ /* ---- callbacks ---------------------------------------------------- */
+ 
+ static void ath10k_nss_ol_ce_cb(struct net_device *netdev,
+ 				struct sk_buff *skb,
+ 				struct napi_struct *napi)
+ {
+-	/* CE raw/exception channel. Format unverified on wave-1. */
++	/* CE raw/exception channel. Format unverified on wave-1.
++	 * HTT T2H control messages (peer_map, TX complete, ADDBA)
++	 * are expected to surface here or on the special channel
++	 * once CE5 belongs to NSS; dropping them is bring-up only.
++	 */
+ 	dev_kfree_skb_any(skb);
+ }
+ 
+@@ -115,10 +181,25 @@
+ {
+ 	struct ath10k_nss_ol_radio *radio = app_data;
+ 
+-	if (radio && radio->ar)
+-		ath10k_info(radio->ar,
+-			    "nss_ol event type=%u response=%u error=%u\n",
++	if (!radio)
++		return;
++	/* NOTIFY is asynchronous (stats etc.), never an ACK. */
++	if (msg->cm.response == NSS_CMN_RESPONSE_NOTIFY)
++		return;
++	if (msg->cm.type != radio->ack_type) {
++		ath10k_warn(radio->ar,
++			    "nss_ol stray event type=%u response=%u error=%u (waiting %u)\n",
++			    msg->cm.type, msg->cm.response, msg->cm.error,
++			    radio->ack_type);
++		return;
++	}
++	radio->ack_status =
++		(msg->cm.response == NSS_CMN_RESPONSE_ACK) ? 0 : -EIO;
++	if (radio->ack_status)
++		ath10k_warn(radio->ar,
++			    "nss_ol msg type=%u rejected response=%u error=%u\n",
+ 			    msg->cm.type, msg->cm.response, msg->cm.error);
++	complete(&radio->ack_done);
+ }
+ 
+ static void ath10k_nss_ol_data_cb(struct net_device *netdev,
+@@ -186,14 +267,33 @@
+ 	dst->base_addr_owner_space = (u32)(uintptr_t)ring->base_addr_owner_space;
+ }
+ 
+-static int ath10k_nss_ol_send(struct ath10k_nss_ol_radio *radio,
+-			      struct nss_wifi_msg *msg, u32 type, u32 len)
++/* Send one wifi_if message and wait for its ACK.  Returns 0 on
++ * ACK, -EIO on a clean firmware reject, -ETIMEDOUT when the
++ * firmware state afterwards is unknown (caller must treat that
++ * as wedged once ring ownership may have moved).
++ */
++static int ath10k_nss_ol_send_sync(struct ath10k_nss_ol_radio *radio,
++				   struct nss_wifi_msg *msg, u32 type,
++				   u32 len)
+ {
++	unsigned long timeout;
++
++	reinit_completion(&radio->ack_done);
++	radio->ack_type = type;
++	radio->ack_status = -EIO;
+ 	nss_cmn_msg_init(&msg->cm, radio->radio_ifnum, type, len,
+ 			 ath10k_nss_ol_event_cb, radio);
+ 	if (nss_wifi_tx_msg(radio->ctx, msg) != NSS_TX_SUCCESS)
+ 		return -EIO;
+-	return 0;
++	timeout = wait_for_completion_timeout(
++		&radio->ack_done,
++		msecs_to_jiffies(ATH10K_NSS_OL_ACK_TIMEOUT_MS));
++	if (!timeout) {
++		ath10k_warn(radio->ar, "nss_ol msg type=%u ACK timeout\n",
++			    type);
++		return -ETIMEDOUT;
++	}
++	return radio->ack_status;
+ }
+ 
+ static void ath10k_nss_ol_free_pools(struct ath10k_nss_ol_radio *radio)
+@@ -215,11 +315,16 @@
+ 				  radio->txdesc_vaddr, radio->txdesc_paddr);
+ 	if (radio->frag_vaddr)
+ 		dma_free_coherent(ar->dev,
+-				  pool * ATH10K_NSS_OL_FRAG_DESC_SIZE,
++				  pool * ATH10K_NSS_OL_FRAG_ALLOC_STRIDE,
+ 				  radio->frag_vaddr, radio->frag_paddr);
+ 	if (radio->pmap_vaddr)
+ 		dma_free_coherent(ar->dev, ATH10K_NSS_OL_PMAP_SIZE,
+ 				  radio->pmap_vaddr, radio->pmap_paddr);
++	radio->rra_pool_vaddr = NULL;
++	radio->peer_pool_vaddr = NULL;
++	radio->txdesc_vaddr = NULL;
++	radio->frag_vaddr = NULL;
++	radio->pmap_vaddr = NULL;
+ }
+ 
+ static int ath10k_nss_ol_alloc_pools(struct ath10k_nss_ol_radio *radio,
+@@ -228,12 +333,14 @@
+ 	struct ath10k *ar = radio->ar;
+ 	int pool = ar->htt.max_num_pending_tx;
+ 
++	if (pool <= 0)
++		return -EINVAL;
+ 	radio->pmap_vaddr = dma_alloc_coherent(ar->dev,
+ 					       ATH10K_NSS_OL_PMAP_SIZE,
+ 					       &radio->pmap_paddr,
+ 					       GFP_KERNEL);
+ 	radio->frag_vaddr = dma_alloc_coherent(ar->dev,
+-					       pool * ATH10K_NSS_OL_FRAG_DESC_SIZE,
++					       pool * ATH10K_NSS_OL_FRAG_ALLOC_STRIDE,
+ 					       &radio->frag_paddr, GFP_KERNEL);
+ 	radio->txdesc_vaddr = dma_alloc_coherent(ar->dev,
+ 						 pool * ATH10K_NSS_OL_TX_DESC_STRIDE,
+@@ -263,18 +370,24 @@
+  * q_state=pmap/530/8, record word 0x1400 (umac verbatim; ath10k
+  * wave-2 code writes record_size=1/multiplier=0 instead - the
+  * two encodings differ and only the umac one is proven on 9882).
+- * Must be sent before any TX (htt.h) i.e. from htt_setup time,
+- * before vdevs exist.  There is no ACK: success only means the
+- * HTC queue accepted it.
++ * Sent from ath10k_htt_setup() between ver_req and rx_ring_cfg
++ * (umac htt_attach_target order, before any TX/vdev).  There is
++ * no ACK: success only means the HTC queue accepted it, and the
++ * message itself travels on CE4 src like every HTT H2T message,
++ * so the Q point must drain CE4 before snapshotting indices.
+  */
+-static int ath10k_nss_ol_send_bank_cfg(struct ath10k_nss_ol_radio *radio)
++int ath10k_nss_ol_bank_cfg(struct ath10k *ar)
+ {
+-	struct ath10k *ar = radio->ar;
++	struct ath10k_nss_ol_radio *radio = ath10k_nss_ol_find(ar);
+ 	struct htt_cmd *cmd;
+ 	struct htt_frag_desc_bank_cfg32 *cfg;
+ 	struct sk_buff *skb;
+ 	int size, ret;
+ 
++	if (!radio || radio->state != ATH10K_NSS_OL_BEGUN ||
++	    radio->bank_cfg_sent)
++		return 0;
++
+ 	size = sizeof(cmd->hdr) + sizeof(cmd->frag_desc_bank_cfg32);
+ 	skb = ath10k_htc_alloc_skb(ar, size);
+ 	if (!skb)
+@@ -306,34 +419,36 @@
+ 		dev_kfree_skb_any(skb);
+ 		return ret;
+ 	}
++	radio->bank_cfg_sent = true;
+ 	ath10k_info(ar, "nss_ol bank_cfg sent frag=%pad pmap=%pad\n",
+ 		    &radio->frag_paddr, &radio->pmap_paddr);
+ 	return 0;
+ }
+ 
+-/* ---- radio lifecycle ---------------------------------------------- */
++/* ---- claim / begin -------------------------------------------------- */
+ 
+-int ath10k_nss_ol_radio_init(struct ath10k *ar)
++/* Claim a probe-order radio_id at core_register time.  Claiming
++ * later (first operational start) would make radio_mask depend
++ * on which radio hostapd happens to start first.
++ */
++int ath10k_nss_ol_radio_claim(struct ath10k *ar)
+ {
+ 	struct ath10k_nss_ol_radio *radio;
+-	struct ath10k_ce *ce_priv;
+-	struct nss_wifi_msg msg;
+ 	u32 radio_id;
+-	int ret;
+ 
+-	if (!ath10k_nss_ol_enable || ath10k_nss_ol_stage <= 0)
++	if (!ath10k_nss_ol_wanted(ar))
++		return 0;
++	if (ath10k_nss_ol_find(ar))
+ 		return 0;
+-	if (ar->hw_params.id != QCA988X_HW_2_0_VERSION)
+-		return 0; /* draft is QCA9882-only */
+ 
+ 	mutex_lock(&ath10k_nss_ol_lock);
+ 	for (radio_id = 0; radio_id < ARRAY_SIZE(ath10k_nss_ol_radios);
+ 	     radio_id++)
+ 		if (!ath10k_nss_ol_radios[radio_id])
+ 			break;
+-	if (radio_id >= ARRAY_SIZE(ath10k_nss_ol_radios) ||
+-	    !(ath10k_nss_ol_radio_mask & BIT(radio_id))) {
++	if (radio_id >= ARRAY_SIZE(ath10k_nss_ol_radios)) {
+ 		mutex_unlock(&ath10k_nss_ol_lock);
++		ath10k_warn(ar, "nss_ol: no free radio slot, OL disabled\n");
+ 		return 0;
+ 	}
+ 	radio = kzalloc(sizeof(*radio), GFP_KERNEL);
+@@ -345,37 +460,391 @@
+ 	radio->radio_id = radio_id;
+ 	radio->radio_ifnum = NSS_WIFI_INTERFACE0 + radio_id;
+ 	radio->stage = ath10k_nss_ol_stage;
++	radio->state = ATH10K_NSS_OL_CLAIMED;
++	init_completion(&radio->ack_done);
+ 	ath10k_nss_ol_radios[radio_id] = radio;
+ 	mutex_unlock(&ath10k_nss_ol_lock);
++	ath10k_info(ar, "nss_ol claimed radio_id=%u stage=%d mask=%x\n",
++		    radio_id, radio->stage, ath10k_nss_ol_radio_mask);
++	return 0;
++}
++
++void ath10k_nss_ol_radio_unclaim(struct ath10k *ar)
++{
++	struct ath10k_nss_ol_radio *radio = NULL;
++	int i;
++
++	mutex_lock(&ath10k_nss_ol_lock);
++	for (i = 0; i < ARRAY_SIZE(ath10k_nss_ol_radios); i++) {
++		if (ath10k_nss_ol_radios[i] &&
++		    ath10k_nss_ol_radios[i]->ar == ar) {
++			radio = ath10k_nss_ol_radios[i];
++			ath10k_nss_ol_radios[i] = NULL;
++			break;
++		}
++	}
++	mutex_unlock(&ath10k_nss_ol_lock);
++	if (!radio)
++		return;
++	/* Unregister with rings handed over means the NSS firmware
++	 * may still hold every pool/ring pointer: leak, do not free.
++	 */
++	if (radio->state == ATH10K_NSS_OL_HANDED ||
++	    radio->state == ATH10K_NSS_OL_WEDGED)
++		ath10k_warn(ar, "nss_ol unregister while handed over, leaking pools\n");
++	else
++		ath10k_nss_ol_free_pools(radio);
++	kfree(radio);
++}
++
++/*
++ * ath10k_core_start() entry, operational starts only.  Allocates
++ * the shared pools (bank cfg in htt_setup needs them) and, for
++ * stage >= 2, arms birth suppression before hif_start posts CE
++ * buffers and before the HTT RX refill: from here on the host
++ * datapath on this radio is deliberately crippled (empty RX
++ * ring, capped CE5 posting) until the Q point either hands the
++ * rings to NSS or the start is aborted and the chip reset.
++ * A wedged radio refuses to start at all: reboot is the exit.
++ */
++int ath10k_nss_ol_radio_begin(struct ath10k *ar)
++{
++	struct ath10k_nss_ol_radio *radio;
++	int ret;
++
++	if (!ath10k_nss_ol_wanted(ar) || !ath10k_nss_ol_operational(ar))
++		return 0;
++	radio = ath10k_nss_ol_find(ar);
++	if (!radio)
++		return 0; /* not claimed (slot exhaustion): host radio */
++	if (!(ath10k_nss_ol_radio_mask & BIT(radio->radio_id)))
++		return 0; /* masked out: host radio, virt_if datapath */
++	if (ar->hw_params.id != QCA988X_HW_2_0_VERSION) {
++		ath10k_warn(ar, "nss_ol: draft is QCA9882-only, host radio\n");
++		return 0;
++	}
++	if (radio->state == ATH10K_NSS_OL_WEDGED ||
++	    radio->state == ATH10K_NSS_OL_HANDED) {
++		ath10k_err(ar, "nss_ol: radio wedged/handed over, reboot required\n");
++		return -EIO;
++	}
++	if (radio->state != ATH10K_NSS_OL_CLAIMED) {
++		ath10k_err(ar, "nss_ol: begin in state %d\n", radio->state);
++		return -EBUSY;
++	}
+ 
+ 	ret = ath10k_nss_ol_alloc_pools(radio, radio->stage >= 2);
+-	if (ret)
+-		goto err_free;
++	if (ret) {
++		ath10k_nss_ol_free_pools(radio);
++		return ret;
++	}
++	radio->bank_cfg_sent = false;
++	radio->init_sent = false;
++	radio->state = ATH10K_NSS_OL_BEGUN;
++	if (radio->stage >= 2)
++		set_bit(ATH10K_FLAG_NSS_OL_BIRTH, &ar->dev_flags);
++	ath10k_info(ar, "nss_ol begin radio_id=%u stage=%d birth=%d\n",
++		    radio->radio_id, radio->stage,
++		    radio->stage >= 2);
++	return 0;
++}
++
++/* ---- Q point: quiesce, reclaim, handover ---------------------------- */
++
++/*
++ * Reclaim every host buffer still posted on the CE5 dest ring so
++ * POST_RECV finds an empty ring (sw == write == HW read index).
++ * The caller has already masked CE5 interrupts, synchronised
++ * NAPI and drained completed messages, so no host consumer can
++ * race us; the only remaining writer is the radio firmware
++ * DMAing a fresh HTT T2H message.  Retracting the HW write
++ * index to sw makes the ring empty from the firmware's point of
++ * view (it must then hold further T2H messages internally, the
++ * standard CE flow-control contract).  If the read index moved
++ * anyway, a message raced in: restore the write index, keep the
++ * buffers posted and let the caller drain + retry.
++ */
++static int ath10k_nss_ol_reclaim_ce5(struct ath10k *ar)
++{
++	struct ath10k_ce *ce = ath10k_ce_priv(ar);
++	struct ath10k_ce_pipe *pipe = &ce->ce_states[5];
++	struct ath10k_ce_ring *ring = pipe->dest_ring;
++	struct ce_desc *base = ring->base_addr_owner_space;
++	struct sk_buff **skbs;
++	unsigned int sw, write, drri, i, n = 0;
++	int ret = 0;
++
++	skbs = kcalloc(ring->nentries, sizeof(*skbs), GFP_KERNEL);
++	if (!skbs)
++		return -ENOMEM;
++
++	spin_lock_bh(&ce->ce_lock);
++	sw = ring->sw_index;
++	write = ring->write_index;
++	drri = ath10k_ce_dest_ring_read_index(ar, 5) & ring->nentries_mask;
++	if (drri != sw) {
++		/* Completed but unprocessed T2H: caller drains. */
++		ret = -EAGAIN;
++		goto out_unlock;
++	}
++	if (sw == write)
++		goto out_unlock; /* already empty */
++
++	for (i = sw; i != write; i = (i + 1) & ring->nentries_mask)
++		skbs[n++] = ring->per_transfer_context[i];
++
++	/* Retract the posted range before freeing anything. */
++	ath10k_ce_dest_ring_write_index(ar, 5, sw);
++	ring->write_index = sw;
++	spin_unlock_bh(&ce->ce_lock);
++
++	/* Firmware must not have consumed a slot in the window. */
++	spin_lock_bh(&ce->ce_lock);
++	drri = ath10k_ce_dest_ring_read_index(ar, 5) & ring->nentries_mask;
++	if (drri != sw) {
++		ath10k_ce_dest_ring_write_index(ar, 5, write);
++		ring->write_index = write;
++		ret = -EAGAIN;
++		goto out_unlock;
++	}
++	for (i = sw; i != write; i = (i + 1) & ring->nentries_mask) {
++		ring->per_transfer_context[i] = NULL;
++		base[i].nbytes = 0;
++	}
++out_unlock:
++	spin_unlock_bh(&ce->ce_lock);
++	if (!ret) {
++		for (i = 0; i < n; i++) {
++			struct sk_buff *skb = skbs[i];
++
++			if (!skb)
++				continue;
++			dma_unmap_single(ar->dev,
++					 ATH10K_SKB_RXCB(skb)->paddr,
++					 skb->len + skb_tailroom(skb),
++					 DMA_FROM_DEVICE);
++			dev_kfree_skb_any(skb);
++		}
++		ath10k_info(ar, "nss_ol CE5 reclaimed %u host buffers, ring empty at %u\n",
++			    n, sw);
++	}
++	kfree(skbs);
++	return ret;
++}
++
++/* Repost CE5 + refill HTT RX: undo birth suppression.  Only used
++ * on the pre-POST_RECV abort path; policy is still to fail the
++ * start (operator asked for OL), this just leaves the radio in
++ * a state where teardown / next start is clean.
++ */
++static void ath10k_nss_ol_restore_host_rings(struct ath10k *ar)
++{
++	struct ath10k_ce *ce = ath10k_ce_priv(ar);
++	struct ath10k_ce_pipe *pipe = &ce->ce_states[5];
++	struct ath10k_ce_ring *ring = pipe->dest_ring;
++	unsigned int posted, want;
++	int ret;
++
++	spin_lock_bh(&ce->ce_lock);
++	posted = (ring->write_index - ring->sw_index) &
++		 ring->nentries_mask;
++	spin_unlock_bh(&ce->ce_lock);
++	want = ring->nentries - 1 - posted;
++
++	while (want--) {
++		struct sk_buff *skb = dev_alloc_skb(pipe->src_sz_max);
++		dma_addr_t paddr;
++
++		if (!skb)
++			break;
++		paddr = dma_map_single(ar->dev, skb->data,
++				       skb->len + skb_tailroom(skb),
++				       DMA_FROM_DEVICE);
++		if (dma_mapping_error(ar->dev, paddr)) {
++			dev_kfree_skb_any(skb);
++			break;
++		}
++		ATH10K_SKB_RXCB(skb)->paddr = paddr;
++		ret = ath10k_ce_rx_post_buf(pipe, skb, paddr);
++		if (ret) {
++			dma_unmap_single(ar->dev, paddr,
++					 skb->len + skb_tailroom(skb),
++					 DMA_FROM_DEVICE);
++			dev_kfree_skb_any(skb);
++			break;
++		}
++	}
++	ath10k_htt_rx_ring_refill(ar);
++}
++
++static void ath10k_nss_ol_unquiesce(struct ath10k *ar,
++				    struct ath10k_nss_ol_radio *radio)
++{
++	/* Reverse order of quiesce.  Gates come off last-ish: CE5
++	 * buffers are back and RX ring refilled before NAPI service
++	 * for CE4/CE5 is allowed again.
++	 */
++	clear_bit(ATH10K_FLAG_NSS_OL_QUIESCED, &ar->dev_flags);
++	ath10k_nss_ol_restore_host_rings(ar);
++	ath10k_ce_enable_interrupt(ar, 5);
++	clear_bit(ATH10K_FLAG_NSS_OL_BIRTH, &ar->dev_flags);
++	radio->state = ATH10K_NSS_OL_BEGUN;
++	ath10k_warn(ar, "nss_ol un-quiesced, host rings restored\n");
++}
++
++static int ath10k_nss_ol_quiesce(struct ath10k *ar,
++				 struct ath10k_nss_ol_radio *radio)
++{
++	struct ath10k_ce *ce = ath10k_ce_priv(ar);
++	struct ath10k_ce_ring *ce4 = ce->ce_states[4].src_ring;
++	struct ath10k_ce_ring *ce5 = ce->ce_states[5].dest_ring;
++	unsigned long deadline;
++	int ret, tries;
++
++	/* Q point preconditions: no vdev, no peer, no host TX, and
++	 * birth suppression really kept the RX ring empty.  Any
++	 * violation means this is a hot handover, which we refuse.
++	 */
++	spin_lock_bh(&ar->data_lock);
++	ret = list_empty(&ar->arvifs) && !ar->monitor_arvif ? 0 : -EBUSY;
++	spin_unlock_bh(&ar->data_lock);
++	if (ret) {
++		ath10k_err(ar, "nss_ol Q point with vdevs present, refusing\n");
++		return ret;
++	}
++	if (ar->htt.num_pending_tx) {
++		ath10k_err(ar, "nss_ol Q point with %d pending TX, refusing\n",
++			   ar->htt.num_pending_tx);
++		return -EBUSY;
++	}
++
++	/* 1. Gate every host path that can touch CE4/CE5/HTT-RX.
++	 *    The flag is checked in: CE service_any (skip 4/5),
++	 *    CE1/CE5 callbacks (no CE4 poll), pci rx_post (no CE5
++	 *    repost, incl. retry timer), HTT replenish + refill
++	 *    (no alloc_idx writes), mac/htt TX submit (no CE4
++	 *    writes, incl. management/beacon), recovery (no
++	 *    restart_work).  CE0-CE3 control plane stays live and
++	 *    NAPI itself is never disabled.
++	 */
++	set_bit(ATH10K_FLAG_NSS_OL_QUIESCED, &ar->dev_flags);
++	radio->state = ATH10K_NSS_OL_QUIESCED;
++
++	/* 2. Mask CE5 copy-complete interrupt (CE4 has none,
++	 *    CE_ATTR_DIS_INTR, it is poll-only), then wait out any
++	 *    in-flight NAPI poll.  Later polls still run for
++	 *    CE1/CE2 but skip CE4/CE5 via the gate.
++	 */
++	ath10k_ce_disable_interrupt(ar, 5);
++	napi_synchronize(&ar->napi);
++
++	/* 3. Kill the refill retry timer and confirm birth
++	 *    suppression held (a timer callback that slipped in
++	 *    before the gate would have filled the RX ring).
++	 */
++	timer_delete_sync(&ar->htt.rx_ring.refill_retry_timer);
++	if (ar->htt.rx_ring.fill_cnt ||
++	    (ar->htt.rx_ring.alloc_idx.vaddr &&
++	     *ar->htt.rx_ring.alloc_idx.vaddr)) {
++		ath10k_err(ar, "nss_ol RX ring not empty at Q (fill %d alloc_idx %u), refusing\n",
++			   ar->htt.rx_ring.fill_cnt,
++			   ar->htt.rx_ring.alloc_idx.vaddr ?
++			   *ar->htt.rx_ring.alloc_idx.vaddr : 0);
++		return -EIO;
++	}
++
++	/* 4. Drain CE4: HTT H2T setup messages (ver_req, bank cfg,
++	 *    rx_ring_cfg, aggr cfg) travelled on CE4 src.  Poll
++	 *    completions directly (the primitive is ungated; only
++	 *    its asynchronous callers are) until the ring is empty
++	 *    so the INIT snapshot indices are final.
++	 */
++	deadline = jiffies + msecs_to_jiffies(ATH10K_NSS_OL_DRAIN_TIMEOUT_MS);
++	while (ce4->sw_index != ce4->write_index) {
++		ath10k_ce_per_engine_service(ar, 4);
++		if (ce4->sw_index == ce4->write_index)
++			break;
++		if (time_after(jiffies, deadline)) {
++			ath10k_err(ar, "nss_ol CE4 drain timeout sw=%u write=%u hw=%u\n",
++				   ce4->sw_index, ce4->write_index,
++				   ce4->hw_index);
++			return -ETIMEDOUT;
++		}
++		msleep(1);
++	}
++	ath10k_ce_per_engine_service(ar, 4);
+ 
+-	/* Stage 1 stops here: tell the radio fw where frag/pmap
+-	 * live, keep the host datapath fully in charge. */
+-	ret = ath10k_nss_ol_send_bank_cfg(radio);
+-	if (ret || radio->stage < 2)
+-		goto out;
+-
+-	/*
+-	 * Stage >=2: real-ring handover.  Caller (core_start) has
+-	 * already run htt_setup + rx refill, i.e. the rings are
+-	 * live and host-owned - unlike umac, which hands over
+-	 * before first use.  Before POST_RECV the host side MUST
+-	 * quiesce: stop CE4/CE5 interrupts and NAPI service for
+-	 * this radio, stop rx refill and HTT TX.  That quiesce is
+-	 * NOT implemented in this draft; without it NSS and host
+-	 * double-write CE4 src / double-consume CE5 dest /
+-	 * double-refill rx_ring alloc_idx.  Refuse rather than
+-	 * corrupt live rings.
+-	 */
+-	ath10k_warn(ar,
+-		    "nss_ol stage>=2 needs CE/HTT quiesce (not in draft)\n");
+-	ret = -EOPNOTSUPP;
+-	goto err_free;
++	/* 5. Drain CE5 completed T2H (version response etc.), then
++	 *    reclaim the pre-posted buffers.  Retry a few times if
++	 *    the firmware races a fresh T2H into the window.
++	 */
++	for (tries = 0; tries < 5; tries++) {
++		ath10k_ce_per_engine_service(ar, 5);
++		ret = ath10k_nss_ol_reclaim_ce5(ar);
++		if (ret != -EAGAIN)
++			break;
++		msleep(1);
++	}
++	if (ret) {
++		ath10k_err(ar, "nss_ol CE5 reclaim failed: %d\n", ret);
++		return ret;
++	}
++	if (ce5->sw_index != ce5->write_index ||
++	    ce4->sw_index != ce4->write_index)
++		return -EIO;
++
++	ath10k_info(ar,
++		    "nss_ol quiesced: CE4 src %u/%u CE5 dest %u/%u alloc_idx 0\n",
++		    ce4->sw_index, ce4->write_index,
++		    ce5->sw_index, ce5->write_index);
++	return 0;
++}
++
++/*
++ * Q point proper: called from ath10k_core_start() right after
++ * ath10k_htt_setup(), i.e. after WMI ready + HTT version/bank/
++ * rx-ring/aggr config, before debug/led start, long before
++ * mac80211 registration completes the open path, hostapd, any
++ * vdev create or vdev up.  Stage 1 is already done (bank cfg);
++ * stage >= 2 quiesces and hands the rings to NSS here.
++ *
++ * Failure policy:
++ *  - before POST_RECV (quiesce, register, INIT reject): RESET
++ *    if INIT was ACKed, un-quiesce, restore host rings, fail
++ *    the start.  Next start (or module reload with stage
++ *    lowered) is a clean host radio; no reboot needed.
++ *  - INIT/RESET timeout: NSS state unknown, wedge, reboot.
++ *  - at/after POST_RECV (incl. its timeout): ring ownership
++ *    has moved or may have moved.  Best-effort STOP/RESET,
++ *    wedge, leak pools, fail the start.  Never un-quiesce,
++ *    never resume host refill on these rings.  Reboot is the
++ *    only proven exit.
++ */
++int ath10k_nss_ol_radio_init(struct ath10k *ar)
++{
++	struct ath10k_nss_ol_radio *radio = ath10k_nss_ol_find(ar);
++	struct ath10k_ce *ce_priv;
++	struct nss_wifi_msg *msg;
++	int ret;
++
++	if (!radio || radio->state != ATH10K_NSS_OL_BEGUN)
++		return 0;
++	if (radio->stage < 2)
++		return 0; /* stage 1: bank cfg only, host datapath */
++	if (!ath10k_nss_ol_allow_realring) {
++		ath10k_warn(ar,
++			    "nss_ol stage>=2 refused at Q point: nss_ol_allow_realring=0 (birth rings left empty, aborting start)\n");
++		return -EOPNOTSUPP;
++	}
++
++	msg = kzalloc(sizeof(*msg), GFP_KERNEL);
++	if (!msg)
++		return -ENOMEM;
++
++	ret = ath10k_nss_ol_quiesce(ar, radio);
++	if (ret)
++		goto err_unquiesce;
+ 
+-	/* Reference sequence once quiesce exists (unreachable): */
+ 	radio->ctx = nss_register_wifi_if(radio->radio_ifnum,
+ 					  ath10k_nss_ol_ce_cb,
+ 					  ath10k_nss_ol_ext_cb,
+@@ -383,182 +852,294 @@
+ 					  NULL, 0);
+ 	if (!radio->ctx) {
+ 		ret = -EIO;
+-		goto err_free;
++		goto err_unquiesce;
+ 	}
++
+ 	ce_priv = ath10k_ce_priv(ar);
+-	memset(&msg, 0, sizeof(msg));
+-	msg.msg.initmsg.radio_id = radio_id;
++	memset(msg, 0, sizeof(*msg));
++	msg->msg.initmsg.radio_id = radio->radio_id;
+ 	if (dev_is_pci(ar->dev))
+-		msg.msg.initmsg.pci_mem =
++		msg->msg.initmsg.pci_mem =
+ 			(u32)pci_resource_start(to_pci_dev(ar->dev), 0);
+-	msg.msg.initmsg.target_type = ATH10K_NSS_OL_TARGET_TYPE;
+-	msg.msg.initmsg.mu_mimo_enhancement_en = 1; /* umac verbatim */
+-	ath10k_nss_ol_fill_ce_ring(&msg.msg.initmsg.ce_tx_state.src_ring,
++	msg->msg.initmsg.target_type = ATH10K_NSS_OL_TARGET_TYPE;
++	msg->msg.initmsg.mu_mimo_enhancement_en = 1; /* umac verbatim */
++	ath10k_nss_ol_fill_ce_ring(&msg->msg.initmsg.ce_tx_state.src_ring,
+ 				   ce_priv->ce_states[4].src_ring);
+-	ath10k_nss_ol_fill_ce_ring(&msg.msg.initmsg.ce_tx_state.dest_ring,
++	ath10k_nss_ol_fill_ce_ring(&msg->msg.initmsg.ce_tx_state.dest_ring,
+ 				   ce_priv->ce_states[4].dest_ring);
+-	msg.msg.initmsg.ce_tx_state.ctrl_addr =
++	msg->msg.initmsg.ce_tx_state.ctrl_addr =
+ 		ce_priv->ce_states[4].ctrl_addr;
+-	ath10k_nss_ol_fill_ce_ring(&msg.msg.initmsg.ce_rx_state.src_ring,
++	ath10k_nss_ol_fill_ce_ring(&msg->msg.initmsg.ce_rx_state.src_ring,
+ 				   ce_priv->ce_states[5].src_ring);
+-	ath10k_nss_ol_fill_ce_ring(&msg.msg.initmsg.ce_rx_state.dest_ring,
++	ath10k_nss_ol_fill_ce_ring(&msg->msg.initmsg.ce_rx_state.dest_ring,
+ 				   ce_priv->ce_states[5].dest_ring);
+-	msg.msg.initmsg.ce_rx_state.ctrl_addr =
++	msg->msg.initmsg.ce_rx_state.ctrl_addr =
+ 		ce_priv->ce_states[5].ctrl_addr;
+-	ret = ath10k_nss_ol_send(radio, &msg, NSS_WIFI_INIT_MSG,
+-				 sizeof(msg.msg.initmsg));
++	ath10k_info(ar,
++		    "nss_ol INIT ce4 ctrl=%x sw=%u write=%u ce5 ctrl=%x sw=%u write=%u pci_mem=%x\n",
++		    msg->msg.initmsg.ce_tx_state.ctrl_addr,
++		    msg->msg.initmsg.ce_tx_state.src_ring.sw_index,
++		    msg->msg.initmsg.ce_tx_state.src_ring.write_index,
++		    msg->msg.initmsg.ce_rx_state.ctrl_addr,
++		    msg->msg.initmsg.ce_rx_state.dest_ring.sw_index,
++		    msg->msg.initmsg.ce_rx_state.dest_ring.write_index,
++		    msg->msg.initmsg.pci_mem);
++	ret = ath10k_nss_ol_send_sync(radio, msg, NSS_WIFI_INIT_MSG,
++				      sizeof(msg->msg.initmsg));
++	if (ret == -ETIMEDOUT)
++		goto err_wedge;
+ 	if (ret)
+ 		goto err_unregister;
++	radio->init_sent = true;
+ 
+-	/* POST_RECV: payload all zero, len = init_msg (umac).  This
+-	 * is the CE takeover point in NSS firmware. */
+-	memset(&msg, 0, sizeof(msg));
+-	ret = ath10k_nss_ol_send(radio, &msg, NSS_WIFI_POST_RECV_MSG,
+-				 sizeof(msg.msg.initmsg));
++	/* POST_RECV: payload all zero, len = init_msg (umac).
++	 * Point of no return: mark handed-over before issuing it,
++	 * so even a timeout is treated as ownership moved.
++	 */
++	set_bit(ATH10K_FLAG_NSS_OL_HANDED_OVER, &ar->dev_flags);
++	radio->state = ATH10K_NSS_OL_HANDED;
++	memset(msg, 0, sizeof(*msg));
++	ret = ath10k_nss_ol_send_sync(radio, msg, NSS_WIFI_POST_RECV_MSG,
++				      sizeof(msg->msg.initmsg));
+ 	if (ret)
+-		goto err_unregister;
++		goto err_stop_reset;
+ 
+-	memset(&msg, 0, sizeof(msg));
+-	msg.msg.httinitmsg.radio_id = radio_id;
+-	msg.msg.httinitmsg.ringsize = ar->htt.rx_ring.size;
+-	msg.msg.httinitmsg.fill_level = ar->htt.rx_ring.fill_level;
++	memset(msg, 0, sizeof(*msg));
++	msg->msg.httinitmsg.radio_id = radio->radio_id;
++	msg->msg.httinitmsg.ringsize = ar->htt.rx_ring.size;
++	msg->msg.httinitmsg.fill_level = ar->htt.rx_ring.fill_level;
+ 	/* field names are right, header comments are swapped */
+-	msg.msg.httinitmsg.paddrs_ringptr =
++	msg->msg.httinitmsg.paddrs_ringptr =
+ 		(u32)(uintptr_t)ar->htt.rx_ring.paddrs_ring_32;
+-	msg.msg.httinitmsg.paddrs_ringpaddr =
++	msg->msg.httinitmsg.paddrs_ringpaddr =
+ 		(u32)ar->htt.rx_ring.base_paddr;
+-	msg.msg.httinitmsg.alloc_idx_vaddr =
++	msg->msg.httinitmsg.alloc_idx_vaddr =
+ 		(u32)(uintptr_t)ar->htt.rx_ring.alloc_idx.vaddr;
+-	msg.msg.httinitmsg.alloc_idx_paddr =
++	msg->msg.httinitmsg.alloc_idx_paddr =
+ 		(u32)ar->htt.rx_ring.alloc_idx.paddr;
+-	ret = ath10k_nss_ol_send(radio, &msg, NSS_WIFI_HTT_INIT_MSG,
+-				 sizeof(msg.msg.httinitmsg));
++	ret = ath10k_nss_ol_send_sync(radio, msg, NSS_WIFI_HTT_INIT_MSG,
++				      sizeof(msg->msg.httinitmsg));
+ 	if (ret)
+-		goto err_unregister;
++		goto err_stop_reset;
+ 
+-	memset(&msg, 0, sizeof(msg));
++	memset(msg, 0, sizeof(*msg));
+ 	/* radio_id and tx_desc_array stay 0: stock umac behaviour */
+-	msg.msg.pdevtxinitmsg.desc_pool_size = ar->htt.max_num_pending_tx;
+-	msg.msg.pdevtxinitmsg.wlanextdesc_addr = (u32)radio->frag_paddr;
+-	msg.msg.pdevtxinitmsg.wlanextdesc_size =
++	msg->msg.pdevtxinitmsg.desc_pool_size = ar->htt.max_num_pending_tx;
++	msg->msg.pdevtxinitmsg.wlanextdesc_addr = (u32)radio->frag_paddr;
++	msg->msg.pdevtxinitmsg.wlanextdesc_size =
+ 		ATH10K_NSS_OL_FRAG_DESC_SIZE;
+-	msg.msg.pdevtxinitmsg.htt_tx_desc_base_vaddr =
++	msg->msg.pdevtxinitmsg.htt_tx_desc_base_vaddr =
+ 		(u32)(uintptr_t)radio->txdesc_vaddr + 8;
+-	msg.msg.pdevtxinitmsg.htt_tx_desc_base_paddr =
++	msg->msg.pdevtxinitmsg.htt_tx_desc_base_paddr =
+ 		(u32)radio->txdesc_paddr;
+-	msg.msg.pdevtxinitmsg.htt_tx_desc_offset =
++	msg->msg.pdevtxinitmsg.htt_tx_desc_offset =
+ 		ATH10K_NSS_OL_TX_DESC_STRIDE;
+-	msg.msg.pdevtxinitmsg.pmap_addr = (u32)radio->pmap_paddr;
+-	ret = ath10k_nss_ol_send(radio, &msg, NSS_WIFI_TX_INIT_MSG,
+-				 sizeof(msg.msg.pdevtxinitmsg));
++	msg->msg.pdevtxinitmsg.pmap_addr = (u32)radio->pmap_paddr;
++	ret = ath10k_nss_ol_send_sync(radio, msg, NSS_WIFI_TX_INIT_MSG,
++				      sizeof(msg->msg.pdevtxinitmsg));
+ 	if (ret)
+-		goto err_unregister;
++		goto err_stop_reset;
+ 
+-	memset(&msg, 0, sizeof(msg));
+-	msg.msg.peer_freelist_append.addr = (u32)radio->peer_pool_paddr;
+-	msg.msg.peer_freelist_append.length = ATH10K_NSS_OL_PEER_POOL_LEN;
+-	msg.msg.peer_freelist_append.num_peers = ATH10K_NSS_OL_FREELIST_NUM;
+-	ret = ath10k_nss_ol_send(radio, &msg,
+-				 NSS_WIFI_PEER_FREELIST_APPEND_MSG,
+-				 sizeof(msg.msg.peer_freelist_append));
++	memset(msg, 0, sizeof(*msg));
++	msg->msg.peer_freelist_append.addr = (u32)radio->peer_pool_paddr;
++	msg->msg.peer_freelist_append.length = ATH10K_NSS_OL_PEER_POOL_LEN;
++	msg->msg.peer_freelist_append.num_peers = ATH10K_NSS_OL_FREELIST_NUM;
++	ret = ath10k_nss_ol_send_sync(radio, msg,
++				      NSS_WIFI_PEER_FREELIST_APPEND_MSG,
++				      sizeof(msg->msg.peer_freelist_append));
+ 	if (ret)
+-		goto err_unregister;
++		goto err_stop_reset;
+ 
+-	memset(&msg, 0, sizeof(msg));
+-	msg.msg.rx_reorder_array_freelist_append.addr =
++	memset(msg, 0, sizeof(*msg));
++	msg->msg.rx_reorder_array_freelist_append.addr =
+ 		(u32)radio->rra_pool_paddr;
+-	msg.msg.rx_reorder_array_freelist_append.length =
++	msg->msg.rx_reorder_array_freelist_append.length =
+ 		ATH10K_NSS_OL_RRA_POOL_LEN;
+-	msg.msg.rx_reorder_array_freelist_append.num_rra =
++	msg->msg.rx_reorder_array_freelist_append.num_rra =
+ 		ATH10K_NSS_OL_FREELIST_NUM;
+-	ret = ath10k_nss_ol_send(radio, &msg,
+-				 NSS_WIFI_RX_REORDER_ARRAY_FREELIST_APPEND_MSG,
+-				 sizeof(msg.msg.rx_reorder_array_freelist_append));
++	ret = ath10k_nss_ol_send_sync(radio, msg,
++				      NSS_WIFI_RX_REORDER_ARRAY_FREELIST_APPEND_MSG,
++				      sizeof(msg->msg.rx_reorder_array_freelist_append));
+ 	if (ret)
+-		goto err_unregister;
++		goto err_stop_reset;
++
++	ath10k_info(ar, "nss_ol handover complete radio_id=%u stage=%d\n",
++		    radio->radio_id, radio->stage);
++	kfree(msg);
++	return 0;
+ 
+-	radio->rings_handed_over = true;
+-out:
++err_stop_reset:
++	/* At/after POST_RECV: best-effort STOP -> RESET, then
++	 * wedge.  Whether NSS really releases the rings is
++	 * unproven; pools leak and the radio stays quiesced.
++	 */
++	ath10k_err(ar, "nss_ol handover failed after POST_RECV (%d), wedging radio, reboot required\n",
++		   ret);
++	memset(msg, 0, sizeof(*msg));
++	msg->msg.stopmsg.radio_id = radio->radio_id;
++	ath10k_nss_ol_send_sync(radio, msg, NSS_WIFI_STOP_MSG,
++				sizeof(msg->msg.stopmsg));
++	msleep(100);
++	memset(msg, 0, sizeof(*msg));
++	msg->msg.resetmsg.radio_id = radio->radio_id;
++	ath10k_nss_ol_send_sync(radio, msg, NSS_WIFI_RESET_MSG,
++				sizeof(msg->msg.resetmsg));
++	msleep(500);
++	radio->init_sent = false;
++err_wedge:
++	set_bit(ATH10K_FLAG_NSS_OL_WEDGED, &ar->dev_flags);
++	radio->state = ATH10K_NSS_OL_WEDGED;
++	if (radio->ctx) {
++		nss_unregister_wifi_if(radio->radio_ifnum);
++		radio->ctx = NULL;
++	}
++	kfree(msg);
+ 	return ret;
+ err_unregister:
++	if (radio->init_sent) {
++		memset(msg, 0, sizeof(*msg));
++		msg->msg.resetmsg.radio_id = radio->radio_id;
++		if (ath10k_nss_ol_send_sync(radio, msg, NSS_WIFI_RESET_MSG,
++					    sizeof(msg->msg.resetmsg)) ==
++		    -ETIMEDOUT)
++			goto err_wedge;
++		radio->init_sent = false;
++	}
+ 	nss_unregister_wifi_if(radio->radio_ifnum);
+-err_free:
+-	ath10k_nss_ol_free_pools(radio);
+-	mutex_lock(&ath10k_nss_ol_lock);
+-	ath10k_nss_ol_radios[radio_id] = NULL;
+-	mutex_unlock(&ath10k_nss_ol_lock);
+-	kfree(radio);
++	radio->ctx = NULL;
++err_unquiesce:
++	if (radio->state == ATH10K_NSS_OL_QUIESCED)
++		ath10k_nss_ol_unquiesce(ar, radio);
++	kfree(msg);
+ 	return ret;
+ }
+ 
++/* ---- teardown ------------------------------------------------------- */
++
++/*
++ * ath10k_core_stop() entry / core_start error path, before the
++ * target suspend + hif_stop chip reset.  Handed-over radios get
++ * the stock STOP -> delay -> RESET -> long delay sequence while
++ * the radio firmware is still alive, then wedge: a later
++ * core_start on this radio refuses until reboot, because NSS
++ * releasing the rings on RESET is unproven.  Pool freeing is
++ * deferred to deinit_post(), after the chip reset, so the radio
++ * firmware cannot DMA into freed pmap/frag memory in between.
++ */
+ void ath10k_nss_ol_radio_deinit(struct ath10k *ar)
+ {
+-	struct ath10k_nss_ol_radio *radio = NULL;
++	struct ath10k_nss_ol_radio *radio = ath10k_nss_ol_find(ar);
+ 	struct nss_wifi_msg *msg;
+-	int i;
+ 
+-	mutex_lock(&ath10k_nss_ol_lock);
+-	for (i = 0; i < ARRAY_SIZE(ath10k_nss_ol_radios); i++) {
+-		if (ath10k_nss_ol_radios[i] &&
+-		    ath10k_nss_ol_radios[i]->ar == ar) {
+-			radio = ath10k_nss_ol_radios[i];
+-			ath10k_nss_ol_radios[i] = NULL;
+-			break;
+-		}
+-	}
+-	mutex_unlock(&ath10k_nss_ol_lock);
+-	if (!radio)
++	if (!radio || radio->state == ATH10K_NSS_OL_CLAIMED)
+ 		return;
+-
+ 	msg = kzalloc(sizeof(*msg), GFP_KERNEL);
+-	if (radio->ctx && msg) {
+-		/* Stock order: STOP, delay, RESET, long delay.
+-		 * Whether NSS really releases the rings is
+-		 * unproven; reboot remains the only proven
+-		 * rollback after a real handover.  Pools are
+-		 * deliberately leaked if rings were handed over:
+-		 * NSS fw may still hold the pointers. */
++	if (radio->state == ATH10K_NSS_OL_HANDED && radio->ctx && msg) {
++		memset(msg, 0, sizeof(*msg));
+ 		msg->msg.stopmsg.radio_id = radio->radio_id;
+-		ath10k_nss_ol_send(radio, msg, NSS_WIFI_STOP_MSG,
+-				   sizeof(msg->msg.stopmsg));
++		ath10k_nss_ol_send_sync(radio, msg, NSS_WIFI_STOP_MSG,
++					sizeof(msg->msg.stopmsg));
+ 		msleep(100);
+ 		memset(msg, 0, sizeof(*msg));
+ 		msg->msg.resetmsg.radio_id = radio->radio_id;
+-		ath10k_nss_ol_send(radio, msg, NSS_WIFI_RESET_MSG,
+-				   sizeof(msg->msg.resetmsg));
++		ath10k_nss_ol_send_sync(radio, msg, NSS_WIFI_RESET_MSG,
++					sizeof(msg->msg.resetmsg));
+ 		msleep(500);
++		radio->init_sent = false;
++		set_bit(ATH10K_FLAG_NSS_OL_WEDGED, &ar->dev_flags);
++		radio->state = ATH10K_NSS_OL_WEDGED;
++		ath10k_warn(ar, "nss_ol deinit after handover: radio wedged until reboot\n");
++	}
++	if (radio->ctx) {
+ 		nss_unregister_wifi_if(radio->radio_ifnum);
++		radio->ctx = NULL;
+ 	}
+ 	kfree(msg);
+-	if (!radio->rings_handed_over)
+-		ath10k_nss_ol_free_pools(radio);
+-	kfree(radio);
++}
++
++/* After hif_stop (chip reset) in core_stop / core_start error
++ * path: now the radio firmware holds no bank/q_state pointers,
++ * so pools of a never-handed-over radio can be freed and the
++ * birth/quiesce gates cleared for the next start.  Wedged
++ * radios keep their pools leaked and their gates set.
++ */
++void ath10k_nss_ol_radio_deinit_post(struct ath10k *ar)
++{
++	struct ath10k_nss_ol_radio *radio = ath10k_nss_ol_find(ar);
++
++	if (!radio || radio->state == ATH10K_NSS_OL_CLAIMED)
++		return;
++	if (radio->state == ATH10K_NSS_OL_WEDGED ||
++	    radio->state == ATH10K_NSS_OL_HANDED) {
++		ath10k_warn(ar, "nss_ol deinit_post: leaking pools (state %d)\n",
++			    radio->state);
++		return;
++	}
++	ath10k_nss_ol_free_pools(radio);
++	clear_bit(ATH10K_FLAG_NSS_OL_QUIESCED, &ar->dev_flags);
++	clear_bit(ATH10K_FLAG_NSS_OL_BIRTH, &ar->dev_flags);
++	radio->bank_cfg_sent = false;
++	radio->state = ATH10K_NSS_OL_CLAIMED;
++}
++
++/*
++ * Automatic firmware recovery would halt the radio, free and
++ * realloc every ring and restart mac80211 while NSS still holds
++ * the old ring addresses: the most dangerous late double-write.
++ * While quiesced/handed/wedged, recovery is refused outright;
++ * the radio stays down and the operator reboots.  Recovery
++ * before the Q point (stage 1, or birth before htt_setup) is
++ * still allowed: rings are host-owned then, and the restarted
++ * start re-runs begin() from a clean claim.
++ */
++bool ath10k_nss_ol_recovery_blocked(struct ath10k *ar)
++{
++	if (!ath10k_nss_ol_quiesced(ar) && !ath10k_nss_ol_handed_over(ar) &&
++	    !ath10k_nss_ol_wedged(ar))
++		return false;
++	ath10k_err(ar,
++		   "nss_ol: firmware recovery blocked (rings owned by NSS), reboot required\n");
++	return true;
+ }
+ 
+ /* ---- VAP lifecycle ------------------------------------------------- */
+-/* Stored in arvif->nss_ol_vap (core.h, CPTCFG_ATH10K_NSS_OL). */
++/* Stored in arvif->nss_ol_vap (core.h, CPTCFG_ATH10K_NSS_OL).
++ * vap_create runs at the end of add_interface: WMI vdev_create
++ * has happened, vdev_start/up has not (that waits for hostapd
++ * channel/beacon config via chanctx assignment + bss_info), so
++ * CONFIGURE here is after-create / before-up as required.
++ * The virt_if skip flag is set only on CONFIGURE ACK, and
++ * add_interface runs before ieee80211_do_open creates virt_if,
++ * so the mutex holds.  A CONFIGURE timeout leaves NSS vdev
++ * state unknown: the vif fails to come up, the radio stays
++ * handed over, and retrying add_interface on the same radio is
++ * not proven safe (dynamic ifnum is recycled below).
++ */
+ 
+ int ath10k_nss_ol_vap_create(struct ath10k *ar, struct ath10k_vif *arvif,
+ 			     struct ieee80211_vif *vif)
+ {
+-	struct ath10k_nss_ol_radio *radio = NULL;
++	struct ath10k_nss_ol_radio *radio = ath10k_nss_ol_find(ar);
+ 	struct ath10k_nss_ol_vap *vap;
+ 	struct nss_wifi_vdev_msg *msg = NULL;
+ 	unsigned long timeout;
+-	int i, ret;
++	int ret;
+ 
+-	if (!ath10k_nss_ol_enable || ath10k_nss_ol_stage < 3)
+-		return 0;
+-	if (vif->type != NL80211_IFTYPE_AP)
+-		return 0; /* single AP VAP first; STA/mesh/monitor later */
+-	mutex_lock(&ath10k_nss_ol_lock);
+-	for (i = 0; i < ARRAY_SIZE(ath10k_nss_ol_radios); i++)
+-		if (ath10k_nss_ol_radios[i] &&
+-		    ath10k_nss_ol_radios[i]->ar == ar)
+-			radio = ath10k_nss_ol_radios[i];
+-	mutex_unlock(&ath10k_nss_ol_lock);
+-	if (!radio || !radio->rings_handed_over)
++	if (!radio || radio->stage < 3 ||
++	    radio->state != ATH10K_NSS_OL_HANDED)
+ 		return 0;
++	if (vif->type != NL80211_IFTYPE_AP) {
++		/* Single AP VAP first.  STA/mesh/IBSS on an OL radio
++		 * would get a virt_if but their TX is gated off CE4
++		 * and RX never reaches mac80211: fail loudly instead
++		 * of silently black-holing.  Monitor is tolerated
++		 * (mac80211 virtual monitor) but sees no data. */
++		if (vif->type == NL80211_IFTYPE_MONITOR)
++			return 0;
++		ath10k_warn(ar, "nss_ol: vif type %d not supported on OL radio\n",
++			    vif->type);
++		return -EOPNOTSUPP;
++	}
+ 
+ 	vap = kzalloc(sizeof(*vap), GFP_KERNEL);
+ 	if (!vap)
+@@ -588,8 +1169,11 @@
+ 	memcpy(msg->msg.vdev_config.mac_addr, vif->addr, ETH_ALEN);
+ 	msg->msg.vdev_config.radio_ifnum = radio->radio_ifnum;
+ 	msg->msg.vdev_config.vdev_id = arvif->vdev_id;
++	msg->msg.vdev_config.hdrcachelen = 24; /* umac-evidenced */
+ 	/* epid/downloadlen/hdrcache/opmode: values TBD from umac
+-	 * vap_create reverse engineering; left zero in draft. */
++	 * vap_create reverse engineering; left zero in draft.
++	 * Filling these wrong does not get a clean reject, it
++	 * silently emits malformed frames. */
+ 	nss_wifi_vdev_msg_init(msg, vap->ifnum,
+ 			       NSS_WIFI_VDEV_INTERFACE_CONFIGURE_MSG,
+ 			       sizeof(msg->msg.vdev_config),
+@@ -601,7 +1185,10 @@
+ 	timeout = wait_for_completion_timeout(&vap->cfg_done,
+ 					      msecs_to_jiffies(1000));
+ 	if (!timeout || vap->cfg_status) {
+-		ret = -ETIMEDOUT;
++		ath10k_warn(ar, "nss_ol CONFIGURE vdev %u %s\n",
++			    arvif->vdev_id,
++			    timeout ? "rejected" : "timeout, NSS vdev state unknown");
++		ret = timeout ? -EIO : -ETIMEDOUT;
+ 		goto err_unregister;
+ 	}
+ 	kfree(msg);
+@@ -628,6 +1215,11 @@
+ 	if (!vap)
+ 		return;
+ 	arvif->nss_ol_vap = NULL;
++	/* Runs before WMI vdev_delete (mac.c hook).  No NSS
++	 * vdev-disable message is sent in this draft: whether
++	 * unregister alone stops NSS queueing for this vdev is
++	 * unproven, so interface down/up cycles on an OL radio
++	 * are a residual risk, not a supported operation yet. */
+ 	nss_unregister_wifi_vdev_if(vap->ifnum);
+ 	nss_dynamic_interface_dealloc_node(vap->ifnum,
+ 					   NSS_DYNAMIC_INTERFACE_TYPE_VAP);
+@@ -645,7 +1237,9 @@
+ 
+ 	/* Caller keeps ownership on error and must slow-path.
+ 	 * NOTE: this eats 802.3 frames; the mac80211 TX hijack
+-	 * point that feeds it is not part of this draft. */
++	 * point that feeds it is not part of this draft.  Until it
++	 * exists, the mac TX gate drops OL-vif frames rather than
++	 * letting them reach CE4. */
+ 	if (!vap)
+ 		return -ENODEV;
+ 	if (skb->len <= ETH_HLEN || skb_shinfo(skb)->nr_frags)
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.h
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.h
+@@ -13,15 +13,35 @@
+  *   1 = bank-cfg probe only: allocate pmap/frag pools and send
+  *       HTT FRAG_DESC_BANK_CFG (type 6) to the radio firmware,
+  *       host datapath unchanged, no NSS ring handover
+- *   2 = real-ring handover: register wifi_if, INIT/POST_RECV/
+- *       HTT_INIT/TX_INIT/freelists with the live CE4/CE5 + HTT
+- *       RX ring; host must stop touching those rings (see .c)
++ *   2 = real-ring handover at the Q point (see below); refused
++ *       unless nss_ol_allow_realring=1 as well
+  *   3 = stage 2 + wifi_vdev datapath (exception/special/xmit)
++ *
++ * Birth handover / Q point (stage >= 2):
++ *   The rings must never be host-owned in the operational start.
++ *   ath10k_nss_ol_radio_begin() runs at ath10k_core_start() entry
++ *   (operational starts only, not the probe-fw start) and sets
++ *   ATH10K_FLAG_NSS_OL_BIRTH, which suppresses the host HTT RX
++ *   ring refill and limits CE5 dest posting to a few buffers
++ *   (HTT version response still has to reach the host).  Bank cfg
++ *   is sent from ath10k_htt_setup() between ver_req and
++ *   rx_ring_cfg (umac order).  The Q point proper is
++ *   ath10k_nss_ol_radio_init() right after htt_setup, before any
++ *   vdev exists: it quiesces every host path that can touch
++ *   CE4/CE5/HTT-RX (ATH10K_FLAG_NSS_OL_QUIESCED), drains CE4,
++ *   reclaims the pre-posted CE5 buffers so the dest ring is
++ *   empty, and only then runs the NSS sequence.  POST_RECV is
++ *   the point of no return: failures before it can un-quiesce,
++ *   failures at/after it wedge the radio until reboot.
++ *
++ * This header must be included after core.h (the flag helpers
++ * read ar->dev_flags).
+  */
+ #ifndef _ATH10K_NSS_OL_H_
+ #define _ATH10K_NSS_OL_H_
+ 
+ #include <linux/types.h>
++#include <linux/bitops.h>
+ 
+ struct ath10k;
+ struct ath10k_vif;
+@@ -29,14 +49,59 @@
+ struct sk_buff;
+ 
+ #ifdef CPTCFG_ATH10K_NSS_OL
++#include "core.h"
++
++int ath10k_nss_ol_radio_claim(struct ath10k *ar);
++void ath10k_nss_ol_radio_unclaim(struct ath10k *ar);
++int ath10k_nss_ol_radio_begin(struct ath10k *ar);
++int ath10k_nss_ol_bank_cfg(struct ath10k *ar);
+ int ath10k_nss_ol_radio_init(struct ath10k *ar);
+ void ath10k_nss_ol_radio_deinit(struct ath10k *ar);
++void ath10k_nss_ol_radio_deinit_post(struct ath10k *ar);
++bool ath10k_nss_ol_recovery_blocked(struct ath10k *ar);
+ int ath10k_nss_ol_vap_create(struct ath10k *ar, struct ath10k_vif *arvif,
+ 			     struct ieee80211_vif *vif);
+ void ath10k_nss_ol_vap_delete(struct ath10k *ar, struct ath10k_vif *arvif);
+ int ath10k_nss_ol_vap_xmit(struct ath10k_vif *arvif, struct sk_buff *skb);
+ bool ath10k_nss_ol_vif_active(struct ath10k_vif *arvif);
++
++/* Birth suppression active: no host RX refill, CE5 pre-post cap. */
++static inline bool ath10k_nss_ol_birth(struct ath10k *ar)
++{
++	return test_bit(ATH10K_FLAG_NSS_OL_BIRTH, &ar->dev_flags);
++}
++
++/* Q point passed: host must not touch CE4/CE5/HTT-RX any more. */
++static inline bool ath10k_nss_ol_quiesced(struct ath10k *ar)
++{
++	return test_bit(ATH10K_FLAG_NSS_OL_QUIESCED, &ar->dev_flags);
++}
++
++static inline bool ath10k_nss_ol_handed_over(struct ath10k *ar)
++{
++	return test_bit(ATH10K_FLAG_NSS_OL_HANDED_OVER, &ar->dev_flags);
++}
++
++static inline bool ath10k_nss_ol_wedged(struct ath10k *ar)
++{
++	return test_bit(ATH10K_FLAG_NSS_OL_WEDGED, &ar->dev_flags);
++}
+ #else
++static inline int ath10k_nss_ol_radio_claim(struct ath10k *ar)
++{
++	return 0;
++}
++static inline void ath10k_nss_ol_radio_unclaim(struct ath10k *ar)
++{
++}
++static inline int ath10k_nss_ol_radio_begin(struct ath10k *ar)
++{
++	return 0;
++}
++static inline int ath10k_nss_ol_bank_cfg(struct ath10k *ar)
++{
++	return 0;
++}
+ static inline int ath10k_nss_ol_radio_init(struct ath10k *ar)
+ {
+ 	return 0;
+@@ -44,6 +109,13 @@
+ static inline void ath10k_nss_ol_radio_deinit(struct ath10k *ar)
+ {
+ }
++static inline void ath10k_nss_ol_radio_deinit_post(struct ath10k *ar)
++{
++}
++static inline bool ath10k_nss_ol_recovery_blocked(struct ath10k *ar)
++{
++	return false;
++}
+ static inline int ath10k_nss_ol_vap_create(struct ath10k *ar,
+ 					   struct ath10k_vif *arvif,
+ 					   struct ieee80211_vif *vif)
+@@ -63,6 +135,22 @@
+ {
+ 	return false;
+ }
++static inline bool ath10k_nss_ol_birth(struct ath10k *ar)
++{
++	return false;
++}
++static inline bool ath10k_nss_ol_quiesced(struct ath10k *ar)
++{
++	return false;
++}
++static inline bool ath10k_nss_ol_handed_over(struct ath10k *ar)
++{
++	return false;
++}
++static inline bool ath10k_nss_ol_wedged(struct ath10k *ar)
++{
++	return false;
++}
+ #endif /* CPTCFG_ATH10K_NSS_OL */
+ 
+ #endif /* _ATH10K_NSS_OL_H_ */
+--- a/drivers/net/wireless/ath/ath10k/core.h
++++ b/drivers/net/wireless/ath/ath10k/core.h
+@@ -872,6 +872,18 @@
+ 
+ 	/* protected by conf_mutex */
+ 	ATH10K_FLAG_NAPI_ENABLED,
++#ifdef CPTCFG_ATH10K_NSS_OL
++	/* NSS OL birth suppression armed (stage>=2 operational
++	 * start): no host HTT RX refill, CE5 posting capped. */
++	ATH10K_FLAG_NSS_OL_BIRTH,
++	/* NSS OL Q point passed: host must not touch CE4/CE5/
++	 * HTT-RX (gates in ce/pci/htt/mac/core). */
++	ATH10K_FLAG_NSS_OL_QUIESCED,
++	/* POST_RECV issued: CE4/CE5/HTT-RX belong to NSS. */
++	ATH10K_FLAG_NSS_OL_HANDED_OVER,
++	/* Ring ownership unknown after OL failure: reboot. */
++	ATH10K_FLAG_NSS_OL_WEDGED,
++#endif
+ };
+ 
+ enum ath10k_cal_mode {

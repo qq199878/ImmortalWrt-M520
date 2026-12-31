@@ -1,0 +1,98 @@
+Subject: [PATCH 0009] ath10k: divert HTT mgmt TX to NSS MGMT_SEND
+
+mac gate lets HTT_MGMT through only when reroute armed;
+htt_mgmt_tx diverts built command to glue instead of HTC/CE4;
+htt_rx translates desc_id slot to msdu_id exactly once.
+Data/WMI/beacon paths unchanged.  DRAFT: not hw validated.
+---
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -4062,17 +4062,19 @@
+ 	struct ath10k_htt *htt = &ar->htt;
+ 	int ret = -EINVAL;
+ 
+-	/* NSS OL Q point passed: CE4 src belongs to NSS.  Every
+-	 * mac80211-originated frame (data, management, beacon
+-	 * via SWBA, offchannel, EAPOL) must stop here instead of
+-	 * reaching ath10k_htt_tx()/ath10k_htt_mgmt_tx().  OL-vif
+-	 * data is supposed to leave via wifi_vdev xmit (mac80211
+-	 * TX hijack not in this draft), management via NSS
+-	 * MGMT_SEND (not implemented): until then dropping is
+-	 * the only non-corrupting option.  WMI mgmt TX (CE3)
+-	 * does not touch CE4 and stays allowed. */
++	/* NSS OL Q point passed: CE4 src belongs to NSS.  Data
++	 * frames must stop here (OL-vif data leaves via
++	 * wifi_vdev xmit, mac80211 TX hijack not in this
++	 * draft).  Management frames may pass only when the
++	 * MGMT_SEND reroute is armed (nss_ol_mgmt=1, radio
++	 * handed over); ath10k_htt_mgmt_tx() then diverts them
++	 * to NSS instead of CE4 and drops non-OL vifs.  WMI
++	 * mgmt TX and beacons (WMI beacon_send_ref, SWBA-driven)
++	 * never touch CE4 and stay allowed. */
+ 	if (ath10k_nss_ol_quiesced(ar) &&
+-	    txpath != ATH10K_MAC_TX_WMI_MGMT) {
++	    txpath != ATH10K_MAC_TX_WMI_MGMT &&
++	    !(txpath == ATH10K_MAC_TX_HTT_MGMT &&
++	      ath10k_nss_ol_mgmt_enabled(ar))) {
+ 		ieee80211_free_txskb(ar->hw, skb);
+ 		return -ENODEV;
+ 	}
+--- a/drivers/net/wireless/ath/ath10k/htt_tx.c
++++ b/drivers/net/wireless/ath/ath10k/htt_tx.c
+@@ -1195,8 +1195,10 @@
+ 	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)msdu->data;
+ 
+ 	/* NSS OL defense in depth (mac TX gate is primary):
+-	 * management/beacon frames must not reach CE4 after Q. */
+-	if (ath10k_nss_ol_quiesced(ar))
++	 * after Q, management frames must not reach CE4; they
++	 * are diverted to NSS MGMT_SEND below when armed, and
++	 * dropped otherwise. */
++	if (ath10k_nss_ol_quiesced(ar) && !ath10k_nss_ol_mgmt_enabled(ar))
+ 		return -ENODEV;
+ 
+ 	len += sizeof(cmd->hdr);
+@@ -1250,6 +1252,20 @@
+ 	memcpy(cmd->mgmt_tx.hdr, msdu->data,
+ 	       min_t(int, msdu->len, HTT_MGMT_FRM_HDR_DOWNLOAD_LEN));
+ 
++	if (ath10k_nss_ol_quiesced(ar)) {
++		/* CE4 belongs to NSS: hand the built command to
++		 * the MGMT_SEND reroute.  txdesc is not sent on
++		 * HTC and no credit is consumed (umac verbatim).
++		 * The msdu stays DMA-mapped and pending until
++		 * the HTT completion or NSS EMSG claims it. */
++		res = ath10k_nss_ol_mgmt_tx(ar, vdev_id, msdu_id,
++					    cmd, len);
++		if (res)
++			goto err_unmap_msdu;
++		dev_kfree_skb_any(txdesc);
++		return 0;
++	}
++
+ 	res = ath10k_htc_send(&htt->ar->htc, htt->eid, txdesc);
+ 	if (res)
+ 		goto err_unmap_msdu;
+--- a/drivers/net/wireless/ath/ath10k/htt_rx.c
++++ b/drivers/net/wireless/ath/ath10k/htt_rx.c
+@@ -4158,6 +4158,20 @@
+ 
+ 		tx_done.msdu_id = __le32_to_cpu(resp->mgmt_tx_completion.desc_id);
+ 
++		if (ath10k_nss_ol_mgmt_enabled(ar)) {
++			/* desc_id is the NSS MGMT_SEND slot (0..31),
++			 * not an msdu_id.  Translate exactly once;
++			 * if the NSS EMSG event already claimed the
++			 * slot, this completion is a duplicate and
++			 * must not unref an unrelated msdu. */
++			u16 msdu_id;
++
++			if (!ath10k_nss_ol_mgmt_compl(ar, tx_done.msdu_id,
++						      &msdu_id))
++				break;
++			tx_done.msdu_id = msdu_id;
++		}
++
+ 		switch (status) {
+ 		case HTT_MGMT_TX_STATUS_OK:
+ 			tx_done.status = HTT_TX_COMPL_STATE_ACK;

@@ -1,0 +1,130 @@
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.c
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c
+@@ -478,6 +478,119 @@
+ 		    tag, pool, who, hits, len);
+ }
+ 
++/* peerret (99964): log-only CE5 return-path census.
++ * nw3 aligned handover (gate 0/0/0/0, INIT 0/0/0,
++ * POST_RECV dst_wr=511/drri=0) still peer -110,
++ * ce_cb=0, ce5_sr_wr 0->2->4 with srri/drri pinned
++ * at 0; pop3 same composition at sw=3 forwarded
++ * peer_map.  NSS consume (0x14a00) exits when the
++ * sw-slot descriptor nbytes is 0, and 99950 census
++ * only runs inside ce_cb, so there is no descriptor
++ * evidence.  Census at the two pmap_dump points
++ * (pair-census pre group-key, pair-post ~2.4 s
++ * later): CE5 dest descriptors (nb_nz slots, addr0,
++ * fl_or, ctx_nz, window 0/1/2/3/509/510/511), CE5
++ * ctrl registers (E1-baseline offset set only), CE4
++ * comparison registers.  CE5 src ring base is in
++ * target/CE space; host deref safety unproven, so
++ * only sr_base/sr_size register values are logged.
++ * Read-only: no register or descriptor writes. */
++static u32 ath10k_nss_ol_peerret_read(struct ath10k *ar,
++				      u32 ctrl_addr, u32 offset)
++{
++	struct ath10k_ce *ce = ath10k_ce_priv(ar);
++
++	if (!ce->bus_ops || !ce->bus_ops->read32)
++		return ~0U;
++	return ce->bus_ops->read32(ar, ctrl_addr + offset);
++}
++
++static void ath10k_nss_ol_peerret_census(struct ath10k *ar,
++					 const char *tag)
++{
++	struct ath10k_ce *ce = ath10k_ce_priv(ar);
++	struct ath10k_ce_ring *ce5d = ce->ce_states[5].dest_ring;
++	u32 ctrl5 = ce->ce_states[5].ctrl_addr;
++	u32 ctrl4 = ce->ce_states[4].ctrl_addr;
++	static const unsigned int win[7] = { 0, 1, 2, 3, 509, 510, 511 };
++	unsigned int nb_slot[8] = {};
++	u16 nb_val[8] = {};
++	int nb_nz = 0, addr0 = 0, ctx_nz = 0, i;
++	u32 fl_or = 0;
++
++	if (ce5d && ce5d->base_addr_owner_space) {
++		struct ce_desc *base = ce5d->base_addr_owner_space;
++
++		for (i = 0; i < (int)ce5d->nentries; i++) {
++			u32 addr = __le32_to_cpu(base[i].addr);
++			u16 nb = __le16_to_cpu(base[i].nbytes);
++			u16 fl = __le16_to_cpu(base[i].flags);
++
++			if (!addr)
++				addr0++;
++			fl_or |= fl;
++			if (ce5d->per_transfer_context[i])
++				ctx_nz++;
++			if (nb) {
++				if (nb_nz < 8) {
++					nb_slot[nb_nz] = i;
++					nb_val[nb_nz] = nb;
++				}
++				nb_nz++;
++			}
++		}
++		ath10k_info(ar,
++			    "nss_ol peerret-census %s ce5dest nentries=%u sw=%u write=%u nb_nz=%d addr0=%d fl_or=%04x ctx_nz=%d nb_slots=%u:%u,%u:%u,%u:%u,%u:%u,%u:%u,%u:%u,%u:%u,%u:%u\n",
++			    tag, ce5d->nentries, ce5d->sw_index,
++			    ce5d->write_index, nb_nz, addr0, fl_or,
++			    ctx_nz,
++			    nb_slot[0], nb_val[0], nb_slot[1], nb_val[1],
++			    nb_slot[2], nb_val[2], nb_slot[3], nb_val[3],
++			    nb_slot[4], nb_val[4], nb_slot[5], nb_val[5],
++			    nb_slot[6], nb_val[6], nb_slot[7], nb_val[7]);
++		for (i = 0; i < 7; i++) {
++			unsigned int s = win[i] & ce5d->nentries_mask;
++
++			ath10k_info(ar,
++				    "nss_ol peerret-census %s win slot=%u addr=%08x nb=%u fl=%04x ctx=%p\n",
++				    tag, s,
++				    __le32_to_cpu(base[s].addr),
++				    __le16_to_cpu(base[s].nbytes),
++				    __le16_to_cpu(base[s].flags),
++				    ce5d->per_transfer_context[s]);
++		}
++	}
++	ath10k_info(ar,
++		    "nss_ol peerret-census %s ce5ctrl sr_base=%08x sr_size=%08x dr_base=%08x dr_size=%08x ctrl1=%08x ce_cmd=%08x host_ie=%08x wm_ie=%08x misc_ie=%08x misc=%08x sr_wr=%u dst_wr=%u srri=%u drri=%u src_wm=%08x dst_wm=%08x\n",
++		    tag,
++		    ath10k_nss_ol_peerret_read(ar, ctrl5, 0x00),
++		    ath10k_nss_ol_peerret_read(ar, ctrl5, 0x04),
++		    ath10k_nss_ol_peerret_read(ar, ctrl5, 0x08),
++		    ath10k_nss_ol_peerret_read(ar, ctrl5, 0x0c),
++		    ath10k_nss_ol_peerret_read(ar, ctrl5, 0x10),
++		    ath10k_nss_ol_peerret_read(ar, ctrl5, 0x18),
++		    ath10k_nss_ol_peerret_read(ar, ctrl5, 0x2c),
++		    ath10k_nss_ol_peerret_read(ar, ctrl5, 0x30),
++		    ath10k_nss_ol_peerret_read(ar, ctrl5, 0x34),
++		    ath10k_nss_ol_peerret_read(ar, ctrl5, 0x38),
++		    ath10k_nss_ol_peerret_read(ar, ctrl5, 0x3c),
++		    ath10k_nss_ol_peerret_read(ar, ctrl5, 0x40),
++		    ath10k_nss_ol_peerret_read(ar, ctrl5, 0x44),
++		    ath10k_nss_ol_peerret_read(ar, ctrl5, 0x48),
++		    ath10k_nss_ol_peerret_read(ar, ctrl5, 0x4c),
++		    ath10k_nss_ol_peerret_read(ar, ctrl5, 0x50));
++	ath10k_info(ar,
++		    "nss_ol peerret-census %s ce4ctrl sr_wr=%u dst_wr=%u srri=%u drri=%u host_ie=%08x wm_ie=%08x misc=%08x\n",
++		    tag,
++		    ath10k_nss_ol_peerret_read(ar, ctrl4, 0x3c),
++		    ath10k_nss_ol_peerret_read(ar, ctrl4, 0x40),
++		    ath10k_nss_ol_peerret_read(ar, ctrl4, 0x44),
++		    ath10k_nss_ol_peerret_read(ar, ctrl4, 0x48),
++		    ath10k_nss_ol_peerret_read(ar, ctrl4, 0x2c),
++		    ath10k_nss_ol_peerret_read(ar, ctrl4, 0x30),
++		    ath10k_nss_ol_peerret_read(ar, ctrl4, 0x38));
++}
++
+ void ath10k_nss_ol_pmap_dump(struct ath10k *ar, const u8 *addr,
+ 			     const char *tag)
+ {
+@@ -528,6 +641,7 @@
+ 				    radio->rra_pool_vaddr,
+ 				    ATH10K_NSS_OL_RRA_POOL_LEN,
+ 				    bcast, "bcast");
++	ath10k_nss_ol_peerret_census(ar, tag);
+ }
+ 
+ bool ath10k_nss_ol_pair_enabled(struct ath10k *ar)

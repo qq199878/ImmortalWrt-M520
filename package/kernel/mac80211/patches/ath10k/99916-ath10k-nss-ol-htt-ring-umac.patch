@@ -1,0 +1,14 @@
+--- a/drivers/net/wireless/ath/ath10k/htt.h
++++ b/drivers/net/wireless/ath/ath10k/htt.h
+@@ -238,6 +238,10 @@
+ #define HTT_RX_RING_SIZE_MIN 128
+ #ifndef CONFIG_ATH10K_SMALLBUFFERS
+-#define HTT_RX_RING_SIZE_MAX 2048
++/* NSS OL T4 countermeasure 3: umac HTT ringsize is 1024.
++ * This sizes the ath10k allocation, the rx_ring_cfg length
++ * told to radio firmware, and NSS HTT_INIT ringsize alike.
++ */
++#define HTT_RX_RING_SIZE_MAX 1024
+ #else
+ #define HTT_RX_RING_SIZE_MAX 512
+ #endif

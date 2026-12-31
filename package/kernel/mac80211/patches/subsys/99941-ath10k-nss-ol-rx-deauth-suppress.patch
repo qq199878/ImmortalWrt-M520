@@ -1,0 +1,22 @@
+--- a/drivers/net/wireless/ath/ath10k/htt_tx.c
++++ b/drivers/net/wireless/ath/ath10k/htt_tx.c
+@@ -1201,4 +1201,19 @@ int ath10k_htt_mgmt_tx(struct ath10k_htt *htt, struct sk_buff *msdu)
+ 	if (ath10k_nss_ol_quiesced(ar) && !ath10k_nss_ol_mgmt_enabled(ar))
+ 		return -ENODEV;
+ 
++	/* unsup (99941 log-only variant): deauth suppression REMOVED.
++	 * Log deauth submits on quiesced radio, fall
++	 * through to MGMT_SEND. Chain step 4. */
++	if (ath10k_nss_ol_quiesced(ar) &&
++	    ieee80211_is_deauth(hdr->frame_control)) {
++		static atomic_t deauth_pass_cnt = ATOMIC_INIT(0);
++		int n = atomic_inc_return(&deauth_pass_cnt);
++	
++		if (n <= 4096)
++			ath10k_info(ar,
++				    "nss_ol deauth-pass n=%d len=%u\n",
++				    n, msdu->len);
++		/* unsup: NO suppression; deauth sent */
++	}
++
+ 	/* mgmt2 (99940): single variable vs fill2 run.

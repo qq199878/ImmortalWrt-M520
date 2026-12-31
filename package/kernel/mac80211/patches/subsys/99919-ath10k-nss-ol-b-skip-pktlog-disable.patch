@@ -1,0 +1,152 @@
+--- a/drivers/net/wireless/ath/ath10k/debug.c
++++ b/drivers/net/wireless/ath/ath10k/debug.c
+@@ -19,6 +19,7 @@
+ #include "debug.h"
+ #include "hif.h"
+ #include "wmi-ops.h"
++#include "nss_ol.h"
+ 
+ /* ms */
+ #define ATH10K_DEBUG_HTT_STATS_INTERVAL 1000
+@@ -1724,6 +1725,18 @@
+ 			ath10k_warn(ar,
+ 				    "failed to enable pktlog filter %x: %d\n",
+ 				    ar->pktlog_filter, ret);
++	} else if (ath10k_nss_ol_handed_over(ar)) {
++		/* B案 (stage17-hostact): single variable vs E1 --
++		 * skip only the pktlog_disable WMI when the radio
++		 * has been handed over to NSS OL.  Fresh module
++		 * load => pktlog_filter==0 here (0x40 peer-stats
++		 * bit is only set later in add_interface), so this
++		 * else branch is the one E1 took.  ret=0 mimics a
++		 * successful disable for core_start. */
++		ath10k_info(ar,
++			    "nss_ol B pktlog_disable skipped handed_over filter=%x\n",
++			    ar->pktlog_filter);
++		ret = 0;
+ 	} else {
+ 		ret = ath10k_wmi_pdev_pktlog_disable(ar);
+ 		if (ret)
+--- a/drivers/net/wireless/ath/ath10k/core.c
++++ b/drivers/net/wireless/ath/ath10k/core.c
+@@ -3350,6 +3350,7 @@
+ 	if (status)
+ 		goto err_hif_stop;
+ 
++	ath10k_nss_ol_e1_host_marker(ar, "core_start-before-debug_start");
+ 	status = ath10k_debug_start(ar);
+ 	if (status)
+ 		goto err_hif_stop;
+@@ -3357,6 +3358,8 @@
+ 	/* E1: host follow-up markers (silent unless handed over) */
+ 	ath10k_nss_ol_e1_host_marker(ar, "core_start-after-debug_start");
+ 
++	ath10k_nss_ol_e1_host_marker(ar,
++				     "core_start-before-target_log_mode");
+ 	status = ath10k_hif_set_target_log_mode(ar, fw_diag_log);
+ 	if (status && status != -EOPNOTSUPP) {
+ 		ath10k_warn(ar, "set target log mode failed: %d\n", status);
+@@ -3366,6 +3369,7 @@
+ 	ath10k_nss_ol_e1_host_marker(ar,
+ 				     "core_start-after-target_log_mode");
+ 
++	ath10k_nss_ol_e1_host_marker(ar, "core_start-before-leds_start");
+ 	status = ath10k_leds_start(ar);
+ 	if (status)
+ 		goto err_hif_stop;
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -16,6 +16,7 @@
+ #include <linux/of.h>
+ #include <linux/bitfield.h>
+ #include <linux/random.h>
++#include <linux/delay.h>
+ 
+ #include "hif.h"
+ #include "core.h"
+@@ -5290,6 +5291,16 @@
+ 		goto err_power_down;
+ 	}
+ 
++	/* B案 markers + 5s pause after core_start return
++	 * (HOSTACT design): separates a long-fuse crash after
++	 * debug_start from ignition by the mac WMI string. */
++	ath10k_nss_ol_e1_host_marker(ar, "mac-after-core_start");
++	if (ath10k_nss_ol_handed_over(ar)) {
++		ath10k_nss_ol_e1_host_marker(ar, "mac-pause-begin");
++		msleep(5000);
++		ath10k_nss_ol_e1_host_marker(ar, "mac-pause-done");
++	}
++
+ 	if (ar->sys_cap_info & WMI_TLV_SYS_CAP_INFO_RFKILL) {
+ 		ret = ath10k_mac_rfkill_config(ar);
+ 		if (ret && ret != -EOPNOTSUPP) {
+@@ -5298,6 +5309,7 @@
+ 		}
+ 	}
+ 
++	ath10k_nss_ol_e1_host_marker(ar, "mac-after-rfkill");
+ 	param = ar->wmi.pdev_param->pmf_qos;
+ 	ret = ath10k_wmi_pdev_set_param(ar, param, 1);
+ 	if (ret) {
+@@ -5305,6 +5317,7 @@
+ 		goto err_core_stop;
+ 	}
+ 
++	ath10k_nss_ol_e1_host_marker(ar, "mac-after-pmf_qos");
+ 	param = ar->wmi.pdev_param->dynamic_bw;
+ 	ret = ath10k_wmi_pdev_set_param(ar, param, 1);
+ 	if (ret) {
+@@ -5338,6 +5351,8 @@
+ 		}
+ 	}
+ 
++	ath10k_nss_ol_e1_host_marker(ar,
++				     "mac-after-dynamic_bw-oui-ocs-burst");
+ 	param = ar->wmi.pdev_param->idle_ps_config;
+ 	ret = ath10k_wmi_pdev_set_param(ar, param, 1);
+ 	if (ret && ret != -EOPNOTSUPP) {
+@@ -5345,7 +5360,9 @@
+ 		goto err_core_stop;
+ 	}
+ 
++	ath10k_nss_ol_e1_host_marker(ar, "mac-after-idle_ps");
+ 	__ath10k_set_antenna(ar, ar->cfg_tx_chainmask, ar->cfg_rx_chainmask);
++	ath10k_nss_ol_e1_host_marker(ar, "mac-after-antenna");
+ 
+ 	/*
+ 	 * By default FW set ARP frames ac to voice (6). In that case ARP
+@@ -5376,6 +5393,8 @@
+ 		}
+ 	}
+ 
++	ath10k_nss_ol_e1_host_marker(ar,
++				     "mac-after-arp_ac-adaptive_cca");
+ 	param = ar->wmi.pdev_param->ani_enable;
+ 	ret = ath10k_wmi_pdev_set_param(ar, param, 1);
+ 	if (ret) {
+@@ -5425,6 +5444,8 @@
+ 		}
+ 	}
+ 
++	ath10k_nss_ol_e1_host_marker(ar,
++				     "mac-after-ani-peerstats-btcoex-bbtiming");
+ 	ar->num_started_vdevs = 0;
+ 	ath10k_regd_update(ar);
+ 
+@@ -5432,6 +5453,7 @@
+ 	ath10k_thermal_set_throttling(ar);
+ 
+ 	ar->radar_conf_state = ATH10K_RADAR_CONFIRMATION_IDLE;
++	ath10k_nss_ol_e1_host_marker(ar, "mac-start-return");
+ 
+ 	mutex_unlock(&ar->conf_mutex);
+ 	return 0;
+@@ -5625,6 +5647,7 @@
+ 	vif->driver_flags |= IEEE80211_VIF_SUPPORTS_UAPSD;
+ 
+ 	mutex_lock(&ar->conf_mutex);
++	ath10k_nss_ol_e1_host_marker(ar, "mac-add_interface-entry");
+ 
+ 	memset(arvif, 0, sizeof(*arvif));
+ 	ath10k_mac_txq_init(vif->txq);

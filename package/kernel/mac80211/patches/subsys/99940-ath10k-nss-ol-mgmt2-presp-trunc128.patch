@@ -1,0 +1,42 @@
+--- a/drivers/net/wireless/ath/ath10k/htt_tx.c
++++ b/drivers/net/wireless/ath/ath10k/htt_tx.c
+@@ -1201,6 +1201,39 @@ int ath10k_htt_mgmt_tx(struct ath10k_htt *htt, struct sk_buff *msdu)
+ 	if (ath10k_nss_ol_quiesced(ar) && !ath10k_nss_ol_mgmt_enabled(ar))
+ 		return -ENODEV;
+ 
++	/* mgmt2 (99940): single variable vs fill2 run.
++	 * fill2: deauth len26 via MGMT_SEND completed
++	 * (HTT type14), probe resp len225 trapped NSS
++	 * PC=40017930 ~5ms after submit, alloc pinned
++	 * 512.  MGMT_SEND desc is fixed 64B (desc_id
++	 * slot<=31, HTC+HTT cmd) regardless of frame
++	 * len; remaining diffs are HTT len field/DMA
++	 * frame fetch, unicast unknown peer, subtype.
++	 * Truncate probe resp only, at an IE boundary,
++	 * to <=128B: crosses the 128 threshold while
++	 * keeping leading IEs (SSID/rates/RSN order)
++	 * so association stays possible.  All other
++	 * frames and stock path untouched. */
++	if (ath10k_nss_ol_quiesced(ar) &&
++	    ieee80211_is_probe_resp(hdr->frame_control) &&
++	    msdu->len > 128) {
++		unsigned int pos = 36; /* hdr24 + fixed12 */
++
++		while (pos + 2 <= msdu->len) {
++			unsigned int ie_len = 2 + msdu->data[pos + 1];
++
++			if (pos + ie_len > 128)
++				break;
++			pos += ie_len;
++		}
++		if (pos > 36 && pos < msdu->len) {
++			ath10k_info(ar,
++				    "nss_ol mgmt2-trunc probe-resp orig_len=%u trunc_len=%u\n",
++				    msdu->len, pos);
++			skb_trim(msdu, pos);
++		}
++	}
++
+ 	len += sizeof(cmd->hdr);
+ 	len += sizeof(cmd->mgmt_tx);
+ 

@@ -1,0 +1,35 @@
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.c
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c
+@@ -2379,4 +2379,32 @@
+ 	msg->msg.initmsg.ce_rx_state.dest_ring.hw_index =
+ 		msg->msg.initmsg.ce_rx_state.dest_ring.sw_index;
++	/* h12 (99966): single-variable INIT index set to 3.
++	 * peerret pr1 (gate 0/0/0/0, INIT 0/0/0) peer -110,
++	 * ce_cb=0, census nb_nz=0: HW never copied into CE5
++	 * dest ring.  H1/H2 bisection: keep natwrap history
++	 * (99965, full circle land 3) and set INIT CE5 dest
++	 * indices 3/3/3 = pop3 morphology.  Peer passes =>
++	 * H1 0-aligned form breaks copy (soak ce~510 sentinel
++	 * trap then expected, recorded); peer -110/ce_cb=0 =>
++	 * H2 natwrap-history fw state.  Gate already 3/3/3/3,
++	 * so this is identity if gate passed; log proves it.
++	 * Host ring/HW regs untouched (drri is HW-owned
++	 * read-only in ath10k).  POST_RECV expect dst_wr=2/
++	 * drri=3 as pop3.  Census 99964 retained as evidence.
++	 * No other composition change vs peerret pr1.
++	 * Expected peer_map fwd as pop3 if H1; sentinel
++	 * slot sw-1=2 trap at ce~510 in soak is the known
++	 * pop3 endpoint, not a new failure.  If H2, census
++	 * nb_nz=0 with sr_wr advancing repeats pr1 exactly
++	 * at gate 3, isolating history as the cause. */
++	ath10k_info(ar,
++		    "nss_ol initidx h12-initidx-3 INIT CE5 dest indices sw=%u write=%u hw=%u -> 3/3/3 drri_hw=%u\n",
++		    msg->msg.initmsg.ce_rx_state.dest_ring.sw_index,
++		    msg->msg.initmsg.ce_rx_state.dest_ring.write_index,
++		    msg->msg.initmsg.ce_rx_state.dest_ring.hw_index,
++		    ath10k_ce_dest_ring_read_index(ar, 5));
++	msg->msg.initmsg.ce_rx_state.dest_ring.sw_index = 3;
++	msg->msg.initmsg.ce_rx_state.dest_ring.write_index = 3;
++	msg->msg.initmsg.ce_rx_state.dest_ring.hw_index = 3;
+ 	msg->msg.initmsg.ce_rx_state.ctrl_addr =
+ 		ce_priv->ce_states[5].ctrl_addr;

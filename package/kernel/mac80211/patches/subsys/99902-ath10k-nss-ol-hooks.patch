@@ -1,0 +1,72 @@
+Subject: [PATCH 2/3] ath10k: NSS OL radio/VAP lifecycle hooks
+
+radio_init after htt_setup in core_start, deinit at core_stop,
+vap_create at end of add_interface, vap_delete before WMI vdev
+delete in remove_interface.  All no-ops when disabled.
+---
+--- a/drivers/net/wireless/ath/ath10k/core.c
++++ b/drivers/net/wireless/ath/ath10k/core.c
+@@ -19,6 +19,7 @@
+ #include <asm/byteorder.h>
+ 
+ #include "core.h"
++#include "nss_ol.h"
+ #include "mac.h"
+ #include "htc.h"
+ #include "hif.h"
+@@ -3325,6 +3326,14 @@
+ 		}
+ 	}
+ 
++	/* NSS OL radio init after htt_setup (bank cfg must precede
++	 * any TX/vdev).  No-op unless nss_ol_enable=1.  Failure is
++	 * fatal only in stage>=2 draft paths; stage 1 probe failure
++	 * also aborts start so the operator notices. */
++	status = ath10k_nss_ol_radio_init(ar);
++	if (status)
++		goto err_hif_stop;
++
+ 	status = ath10k_debug_start(ar);
+ 	if (status)
+ 		goto err_hif_stop;
+@@ -3380,6 +3389,7 @@
+ void ath10k_core_stop(struct ath10k *ar)
+ {
+ 	lockdep_assert_held(&ar->conf_mutex);
++	ath10k_nss_ol_radio_deinit(ar);
+ 	ath10k_debug_stop(ar);
+ 
+ 	/* try to suspend target */
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -19,6 +19,7 @@
+ 
+ #include "hif.h"
+ #include "core.h"
++#include "nss_ol.h"
+ #include "debug.h"
+ #include "wmi.h"
+ #include "htt.h"
+@@ -5922,6 +5923,12 @@
+ 		ieee80211_wake_queue(ar->hw, arvif->vdev_id);
+ 	spin_unlock_bh(&ar->htt.tx_lock);
+ 
++	/* NSS OL wifi_vdev registration (stage>=3 only, else no-op).
++	 * Sets IEEE80211_OFFLOAD_NSS_OL so mac80211 skips virt_if. */
++	ret = ath10k_nss_ol_vap_create(ar, arvif, vif);
++	if (ret)
++		goto err_peer_delete;
++
+ 	mutex_unlock(&ar->conf_mutex);
+ 	return 0;
+ 
+@@ -5978,6 +5985,9 @@
+ 
+ 	mutex_lock(&ar->conf_mutex);
+ 
++	/* Unregister NSS wifi_vdev before WMI vdev delete. */
++	ath10k_nss_ol_vap_delete(ar, arvif);
++
+ 	ret = ath10k_spectral_vif_stop(arvif);
+ 	if (ret)
+ 		ath10k_warn(ar, "failed to stop spectral for vdev %i: %d\n",

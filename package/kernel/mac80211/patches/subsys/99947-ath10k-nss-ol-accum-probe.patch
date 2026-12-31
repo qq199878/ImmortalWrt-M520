@@ -1,0 +1,80 @@
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.c
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c
+@@ -700,6 +700,13 @@
+ 	bool valid, fwd, changed;
+ 	long data_off0;
+ 	phys_addr_t phys0;
++	/* accum-probe (99947): log-only counters. */
++	struct ath10k_ce *accum_ce;
++	struct ath10k_ce_ring *accum_ce5, *accum_ce4;
++	u32 accum_alloc_idx, accum_desc_id;
++	int accum_busy, accum_i;
++	static atomic64_t accum_peer_map = ATOMIC64_INIT(0);
++	static atomic64_t accum_peer_unmap = ATOMIC64_INIT(0);
+ 	u8 raw;
+ 
+ 	if (skb_is_nonlinear(skb) && skb_linearize(skb))
+@@ -747,18 +754,61 @@
+ 	type = ath10k_nss_ol_ce_mapped(ar, raw, &valid);
+ 	fwd = valid && ath10k_nss_ol_ce_whitelisted(type, skb->len);
+ 
++	/* accum-probe (99947): long u4 trapped after
++	 * fwd_total=508/drop=2 (ce_total~510) on a probe
++	 * resp, ~512-event boundary candidates: CE5 dest
++	 * ring nentries, HTT rx_ring alloc_idx wrap
++	 * (fill512 + 512 = ringsize 1024), mgmt desc slot
++	 * reuse, peer map/unmap accumulation.  Log all
++	 * candidate counters on every forwarded event so
++	 * the trap-adjacent line identifies which counter
++	 * sits at its boundary.  Log-only, no behaviour
++	 * change. */
++	if (type == HTT_T2H_MSG_TYPE_PEER_MAP)
++		atomic64_inc(&accum_peer_map);
++	if (type == HTT_T2H_MSG_TYPE_PEER_UNMAP)
++		atomic64_inc(&accum_peer_unmap);
++	accum_ce = ath10k_ce_priv(ar);
++	accum_ce5 = accum_ce->ce_states[5].dest_ring;
++	accum_ce4 = accum_ce->ce_states[4].src_ring;
++	accum_alloc_idx = ar->htt.rx_ring.alloc_idx.vaddr ?
++		__le32_to_cpu(*ar->htt.rx_ring.alloc_idx.vaddr) :
++		0xffffffff;
++	accum_desc_id = 0xffffffff;
++	if (type == HTT_T2H_MSG_TYPE_MGMT_TX_COMPLETION &&
++	    skb->len >= 8)
++		accum_desc_id = get_unaligned_le32(skb->data + 4);
++	accum_busy = 0;
++	for (accum_i = 0; accum_i < ARRAY_SIZE(radio->mgmt_slots);
++	     accum_i++)
++		accum_busy += radio->mgmt_slots[accum_i].busy;
++
+ 	if (atomic_inc_return(&radio->ce_diag) <= 128 || fwd || changed) {
+ 		ath10k_info(ar,
+-			    "nss_ol htt-event-relay ce_cb len=%u off=%u raw=%u type=%d valid=%d fwd=%d changed=%d skb=%p head=%p data_off=%ld tail_off=%ld end_off=%ld truesize=%u nr_frags=%u phys=%pa fwd_total=%lld drop_total=%lld\n",
++			    "nss_ol htt-event-relay ce_cb len=%u off=%u raw=%u type=%d valid=%d fwd=%d changed=%d skb=%p head=%p data_off=%ld tail_off=%ld end_off=%ld truesize=%u nr_frags=%u phys=%pa fwd_total=%lld drop_total=%lld accum-probe ce_total=%lld alloc_idx=%u ce5_drri=%u ce5_nent=%u ce5_sw=%u ce5_write=%u ce4_nent=%u ce4_sw=%u ce4_write=%u ce4_hw=%u mgmt_sent=%lld mgmt_compl=%lld mgmt_drop=%lld slot_busy=%d desc_id=%u peer_map=%lld peer_unmap=%lld\n",
+ 			    orig_len, off, raw, type, valid, fwd, changed,
+ 			    skb, skb->head,
+ 			    data_off0,
+ 			    (long)(skb_tail_pointer(skb) - skb->head),
+ 			    (long)(skb_end_pointer(skb) - skb->head),
+ 			    skb->truesize, skb_shinfo(skb)->nr_frags,
+ 			    &phys0,
+ 			    atomic64_read(&radio->ce_fwd),
+-			    atomic64_read(&radio->ce_drop));
++			    atomic64_read(&radio->ce_drop),
++			    atomic64_read(&radio->ce_fwd) +
++			    atomic64_read(&radio->ce_drop),
++			    accum_alloc_idx,
++			    ath10k_ce_dest_ring_read_index(ar, 5),
++			    accum_ce5->nentries, accum_ce5->sw_index,
++			    accum_ce5->write_index,
++			    accum_ce4->nentries, accum_ce4->sw_index,
++			    accum_ce4->write_index, accum_ce4->hw_index,
++			    atomic64_read(&radio->mgmt_sent),
++			    atomic64_read(&radio->mgmt_compl),
++			    atomic64_read(&radio->mgmt_drop),
++			    accum_busy, accum_desc_id,
++			    atomic64_read(&accum_peer_map),
++			    atomic64_read(&accum_peer_unmap));
+ 		ath10k_info(ar,
+ 			    "nss_ol htt-event-relay ce_cb before=%*ph\n",
+ 			    dump_len, before);

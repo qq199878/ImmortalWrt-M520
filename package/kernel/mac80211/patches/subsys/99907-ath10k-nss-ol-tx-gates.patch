@@ -1,0 +1,55 @@
+Subject: [PATCH] ath10k: NSS OL TX gates
+
+mac TX submit drops data/management/beacon/offchannel frames
+instead of writing CE4 after the Q point (WMI mgmt via CE3
+stays allowed); htt_mgmt_tx defense-in-depth gate.  OL-vif
+data must leave via wifi_vdev xmit once the mac80211 TX
+hijack exists; until then dropping is the safe option.
+---
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -4062,6 +4062,21 @@
+ 	struct ath10k_htt *htt = &ar->htt;
+ 	int ret = -EINVAL;
+ 
++	/* NSS OL Q point passed: CE4 src belongs to NSS.  Every
++	 * mac80211-originated frame (data, management, beacon
++	 * via SWBA, offchannel, EAPOL) must stop here instead of
++	 * reaching ath10k_htt_tx()/ath10k_htt_mgmt_tx().  OL-vif
++	 * data is supposed to leave via wifi_vdev xmit (mac80211
++	 * TX hijack not in this draft), management via NSS
++	 * MGMT_SEND (not implemented): until then dropping is
++	 * the only non-corrupting option.  WMI mgmt TX (CE3)
++	 * does not touch CE4 and stays allowed. */
++	if (ath10k_nss_ol_quiesced(ar) &&
++	    txpath != ATH10K_MAC_TX_WMI_MGMT) {
++		ieee80211_free_txskb(ar->hw, skb);
++		return -ENODEV;
++	}
++
+ 	switch (txpath) {
+ 	case ATH10K_MAC_TX_HTT:
+ 		ret = ath10k_htt_tx(htt, txmode, skb);
+--- a/drivers/net/wireless/ath/ath10k/htt_tx.c
++++ b/drivers/net/wireless/ath/ath10k/htt_tx.c
+@@ -13,6 +13,8 @@
+ #include "hif.h"
+ #include "txrx.h"
+ #include "debug.h"
++#include "core.h"
++#include "nss_ol.h"
+ 
+ static u8 ath10k_htt_tx_txq_calc_size(size_t count)
+ {
+@@ -1192,6 +1194,11 @@
+ 	const u8 *peer_addr;
+ 	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)msdu->data;
+ 
++	/* NSS OL defense in depth (mac TX gate is primary):
++	 * management/beacon frames must not reach CE4 after Q. */
++	if (ath10k_nss_ol_quiesced(ar))
++		return -ENODEV;
++
+ 	len += sizeof(cmd->hdr);
+ 	len += sizeof(cmd->mgmt_tx);
+ 

@@ -1,0 +1,27 @@
+--- a/drivers/net/wireless/ath/ath10k/nss_ol.c
++++ b/drivers/net/wireless/ath/ath10k/nss_ol.c
+@@ -1021,16 +1021,23 @@
+ 				   ce_priv->ce_states[5].src_ring);
+ 	ath10k_nss_ol_fill_ce_ring(&msg->msg.initmsg.ce_rx_state.dest_ring,
+ 				   ce_priv->ce_states[5].dest_ring);
++	/* ath10k never initialises dest ring hw_index (kzalloc 0);
++	 * quiesced empty ring has hw == sw == write (umac reads the
++	 * hw register).  Copying 0 sent sw=2/write=2/hw=0 in T4.
++	 */
++	msg->msg.initmsg.ce_rx_state.dest_ring.hw_index =
++		msg->msg.initmsg.ce_rx_state.dest_ring.sw_index;
+ 	msg->msg.initmsg.ce_rx_state.ctrl_addr =
+ 		ce_priv->ce_states[5].ctrl_addr;
+ 	ath10k_info(ar,
+-		    "nss_ol INIT ce4 ctrl=%x sw=%u write=%u ce5 ctrl=%x sw=%u write=%u pci_mem=%x\n",
++		    "nss_ol INIT ce4 ctrl=%x sw=%u write=%u ce5 ctrl=%x sw=%u write=%u hw=%u pci_mem=%x\n",
+ 		    msg->msg.initmsg.ce_tx_state.ctrl_addr,
+ 		    msg->msg.initmsg.ce_tx_state.src_ring.sw_index,
+ 		    msg->msg.initmsg.ce_tx_state.src_ring.write_index,
+ 		    msg->msg.initmsg.ce_rx_state.ctrl_addr,
+ 		    msg->msg.initmsg.ce_rx_state.dest_ring.sw_index,
+ 		    msg->msg.initmsg.ce_rx_state.dest_ring.write_index,
++		    msg->msg.initmsg.ce_rx_state.dest_ring.hw_index,
+ 		    msg->msg.initmsg.pci_mem);
+ 	ret = ath10k_nss_ol_send_sync(radio, msg, NSS_WIFI_INIT_MSG,
+ 				      sizeof(msg->msg.initmsg));
